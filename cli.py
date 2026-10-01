@@ -4400,6 +4400,11 @@ cli.command(name="validate-system")(_validate_system_fn)
 cli.command(name="inspect-run")(_inspect_run_fn)
 cli.command(name="campaign-build")(_campaign_build_fn)
 
+# ── Assembly reasoning (S1: read-only dry-run / inspect) ─────────────────────
+from core.assembly.cli import assemble_fn as _assemble_fn  # noqa: E402
+
+cli.command(name="assemble")(_assemble_fn)
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 

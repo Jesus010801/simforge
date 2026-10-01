@@ -43,7 +43,8 @@ _MIN_LOCAL_FRAME_POINTS = 3
 # Sanity limit (nm) on centroid-aligned heavy-atom deviation for the
 # geometric nearest-neighbour correspondence fallback. Above this, the
 # match is treated as ambiguous/unreliable rather than silently accepted.
-_MAX_GEOMETRIC_MATCH_DEVIATION = 0.5
+MAX_GEOMETRIC_MATCH_DEVIATION_NM = 0.5
+_MAX_GEOMETRIC_MATCH_DEVIATION = MAX_GEOMETRIC_MATCH_DEVIATION_NM   # existing internal name
 
 # Reference masses (Da) and tolerance for element lookup
 _MASS_TABLE: list[tuple[float, str]] = [
@@ -68,7 +69,7 @@ def _element_from_mass(mass: float) -> str:
     return "X"
 
 
-def _match_atoms(
+def match_atoms_nearest_neighbour(
     ref_elements: list[str],
     ref_coords: np.ndarray,   # (N, 3) nm
     pose_elements: list[str],
@@ -116,6 +117,10 @@ def _match_atoms(
         used.add(best)
 
     return mapping
+
+
+#: existing internal name, kept for current callers (pose_rewriter, chemical_perception)
+_match_atoms = match_atoms_nearest_neighbour
 
 
 def _heavy_atom_rmsd(
