@@ -12,7 +12,11 @@ Frontier rule — the most scientifically advanced *coherent* state wins:
    never used.
 3. Small-molecule-only coordinates never become the frontier when a larger
    scaffold exists; they are component sources (e.g. a parameterized geometry).
-4. Two distinct, equally ranked candidates are a ``Decision`` — not a guess.
+4. Among equally ranked candidates, a *verified* lineage descendant (validated
+   provenance sidecar, or the journal fallback, whose recorded output hashes
+   still match the files) supersedes its ancestor.
+5. Two distinct, equally ranked candidates not ordered by verified lineage are
+   a ``Decision`` — not a guess.
 
 Older candidates are kept and labelled ``superseded`` with the reason.
 """
@@ -60,6 +64,7 @@ class ResolverOptions:
     pose_transfer_threshold_nm: float = DEFAULT_POSE_TRANSFER_THRESHOLD_NM
     decisions: dict[str, str] = field(default_factory=dict)
     data_dir: Optional[Path] = None
+    lineage: Optional[object] = None            # core.assembly.lineage.Lineage
 
 
 @dataclass
@@ -142,7 +147,10 @@ def _parse_all(res: Resolution) -> None:
                 rec.summary["box"] = view.box
                 rec.summary["has_velocities"] = view.has_velocities
             elif fmt in ("top", "itp"):
-                topo = parse_topology(a.abspath, project_root=root, data_dir=data_dir)
+                # generated topologies must resolve their includes on their own (no
+                # project-root fallback): they may never work only by location accident
+                topo = parse_topology(a.abspath, project_root=None if a.in_workspace else root,
+                                      data_dir=data_dir)
                 res.topologies[rec.id] = topo
                 rec.role = classify_topology_file(topo)
                 rec.summary.update({
@@ -328,6 +336,11 @@ def _select_frontier(res: Resolution) -> None:
     scored = sorted(((_score(res, c), c) for c in candidates), key=lambda t: (t[0], t[1]), reverse=True)
     best_score, best = scored[0]
     ties = [c for s, c in scored if s == best_score and c != best]
+    lineage_superseded: dict[str, str] = {}
+    if ties and res.options.lineage is not None:
+        group = [best] + ties
+        remaining = _lineage_order(res, group, lineage_superseded)
+        best, ties = remaining[0], remaining[1:]
     if ties:
         did = "frontier_coordinates"
         options = [DecisionOption(key=c, label=res.record(c).path, evidence=[Evidence(
@@ -359,7 +372,9 @@ def _select_frontier(res: Resolution) -> None:
             rec.status_reason = "small-molecule coordinates (component source, not a system frontier)"
             continue
         why = [f"rank {s} < frontier rank {best_score}"]
-        if ccomp.level < comp.level:
+        if c in lineage_superseded:
+            why = [lineage_superseded[c]]
+        elif ccomp.level < comp.level:
             why = [f"assembly level {ccomp.level} ({level_names[ccomp.level]}) < frontier level "
                    f"{comp.level} ({level_names[comp.level]})"]
         elif s[3] < best_score[3]:
@@ -377,6 +392,41 @@ def _select_frontier(res: Resolution) -> None:
                                     "reason": a.record.status_reason})
 
 
+def _sha(res: Resolution, aid: str) -> str:
+    from core.assembly.fingerprint import full_sha
+    a = res.discovery.by_id(aid)
+    return full_sha(a.record, a.abspath)
+
+
+def _lineage_order(res: Resolution, group: list[str], superseded: dict[str, str]) -> list[str]:
+    """Drop every candidate that is a verified lineage ancestor of another candidate."""
+    lin = res.options.lineage
+    shas = {c: _sha(res, c) for c in group}
+    keep = []
+    for c in group:
+        chain_to = None
+        for d in group:
+            if d == c or shas[d] == shas[c]:
+                continue
+            chain = lin.path_between(shas[c], shas[d])
+            if chain:
+                chain_to = (d, chain)
+                break
+        if chain_to is None:
+            keep.append(c)
+        else:
+            d, chain = chain_to
+            superseded[c] = (f"verified lineage ancestor of {res.record(d).path} via "
+                             + " -> ".join(f"{e.operation} [{e.source}: {e.origin}]" for e in chain))
+    if not keep:                                 # cyclic provenance: never guess
+        superseded.clear()
+        return group
+    if len(keep) == 1 and superseded:
+        res.frontier.reasons.append(f"{res.record(keep[0]).path}: verified lineage descendant of "
+                                    + ", ".join(res.record(c).path for c in sorted(superseded)))
+    return keep
+
+
 def _select_topology(res: Resolution) -> None:
     cid = res.frontier.coordinates
     if cid is None:
@@ -392,7 +442,12 @@ def _select_topology(res: Resolution) -> None:
                    tuple(equivalence_key(topo.moleculetype(n)) for n, _ in topo.molecules),
                    tuple(sorted((k, v.params) for k, v in topo.atomtypes.items())))
             groups.setdefault(sig, []).append(tid)
-        if len(groups) > 1:
+        produced = _lineage_topology(res, cid, [t for t, _ in consistent]) if len(groups) > 1 else None
+        if produced is not None:
+            tid = produced
+            res.frontier.reasons.append(f"{res.record(produced).path}: produced together with the frontier "
+                                        "coordinates by one verified operation (provenance lineage)")
+        elif len(groups) > 1:
             did = "frontier_topology"
             ids = sorted(t for t, _ in consistent)
             dec = Decision(id=did, question="Several non-equivalent master topologies describe the "
@@ -439,6 +494,16 @@ def _select_topology(res: Resolution) -> None:
             rec.status_reason = ("master topology does not reproduce the frontier coordinates"
                                  + (f" ({al.status}: {al.detail})" if al else " (atom count differs)"))
             res.frontier.superseded.append({"artifact": tid, "path": rec.path, "reason": rec.status_reason})
+
+
+def _lineage_topology(res: Resolution, cid: str, tops: list[str]) -> Optional[str]:
+    """The one candidate topology a verified edge produced together with the frontier coordinates."""
+    lin = res.options.lineage
+    if lin is None:
+        return None
+    sibling_shas = {s for e in lin.verified if _sha(res, cid) in e.output_shas for _, _, s in e.outputs}
+    hits = [t for t in tops if _sha(res, t) in sibling_shas]
+    return hits[0] if len(hits) == 1 else None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

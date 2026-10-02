@@ -122,6 +122,14 @@ def render(manifest: AssemblyManifest, console: Console, *, show_artifacts: bool
     if show_plan and manifest.plan is not None:
         plan = manifest.plan
         c.print(f"\n[bold]Target state:[/] {manifest.desired_state['name']}")
+        params = manifest.desired_state.get("parameters", {})
+        srcs = params.get("parameter_sources", {})
+        labels = {"legacy_planning_default": "legacy planning default — not a user choice",
+                  "explicit_flag": "explicit flag", "assembly_target": "assembly target",
+                  "execute_unspecified": "unspecified"}
+        for k in ("ion_concentration_M", "box_padding_nm", "cutoff_nm"):
+            if k in srcs:
+                c.print(f"  [dim]{k} = {params.get(k)} ({labels.get(srcs[k], srcs[k])})[/]")
         c.print(f"\n[bold]Planned operations[/] [dim](status: {plan.status})[/]\n")
         if not plan.operations:
             c.print("  none — " + ("the system is already beyond simulation_ready"

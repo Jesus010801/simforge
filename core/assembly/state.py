@@ -27,10 +27,28 @@ S, A, I, U, NA = (FacetStatus.SATISFIED, FacetStatus.ABSENT, FacetStatus.INCONSI
 
 @dataclass
 class TargetOptions:
-    ion_concentration_M: float = 0.15
-    box_padding_nm: float = 1.0
-    cutoff_nm: float = 1.2
+    """Predicate parameters.  The defaults reproduce the S1 ``--dry-run`` flags; an
+    ``AssemblyTarget`` maps onto this with ``None`` for anything it leaves
+    unspecified (``None`` = that check is not performed / not assumed)."""
+    ion_concentration_M: Optional[float] = 0.15
+    box_padding_nm: Optional[float] = 1.0
+    cutoff_nm: Optional[float] = 1.2
     neutral_tolerance_e: float = 0.5
+    solvent_required: bool = True
+    box_vectors_nm: Optional[tuple[float, float, float]] = None
+    box_tolerance_nm: float = 1e-3
+    expected_forcefield: Optional[str] = None
+
+    @classmethod
+    def from_target(cls, target) -> "TargetOptions":
+        return cls(ion_concentration_M=target.ions.concentration_M,
+                   box_padding_nm=target.box.padding_nm if target.box.mode == "padding" else None,
+                   cutoff_nm=target.box.cutoff_nm,
+                   neutral_tolerance_e=target.ions.neutral_tolerance_e,
+                   solvent_required=target.solvent.mode == "explicit",
+                   box_vectors_nm=target.box.vectors_nm if target.box.mode == "fixed" else None,
+                   box_tolerance_nm=target.box.tolerance_nm,
+                   expected_forcefield=target.forcefield)
 
 
 def _f(name, status, detail="", evidence=None) -> Facet:
@@ -258,13 +276,19 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
 
     _box_facet(view, comp, target, F)
 
-    if comp.water_molecules:
+    if not target.solvent_required:
+        F["solvent"] = _f("solvent", NA if not comp.water_molecules else S,
+                          "explicit solvent not required by the assembly target"
+                          + (f" ({comp.water_molecules} water molecules present)" if comp.water_molecules else ""))
+    elif comp.water_molecules:
         F["solvent"] = _f("solvent", S, f"{comp.water_molecules} water molecules")
     else:
         F["solvent"] = _f("solvent", A, "no water molecules in the frontier")
 
     if not comp.residues_by_class.get("lipid"):
         F["membrane_core_water"] = _f("membrane_core_water", NA, "no membrane")
+    elif not target.solvent_required and not comp.water_molecules:
+        F["membrane_core_water"] = _f("membrane_core_water", NA, "no explicit solvent required")
     elif not comp.water_molecules:
         F["membrane_core_water"] = _f("membrane_core_water", S, "no solvent present, hence no water in the "
                                       "membrane core (vacuously satisfied; solvation will invalidate this)")
@@ -276,7 +300,10 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
     if topo is not None and al is not None and al.consistent:
         q = net_charge(topo, al.blocks)
     st.net_charge = None if q is None else round(q, 4)
-    if not comp.water_molecules:
+    conc = ("unspecified" if target.ion_concentration_M is None else f"{target.ion_concentration_M} M")
+    if not target.solvent_required and not comp.water_molecules:
+        F["ions"] = _f("ions", NA, "no explicit solvent required by the assembly target")
+    elif not comp.water_molecules:
         F["ions"] = _f("ions", A, "unsolvated system")
     elif q is None:
         F["ions"] = _f("ions", U if comp.ions else A, "net charge unknown (no consistent topology)")
@@ -286,7 +313,7 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
     elif comp.ions:
         F["ions"] = _f("ions", I, f"ions present but net charge {q:+.4f} e")
     else:
-        F["ions"] = _f("ions", A, f"no ions; net charge {q:+.4f} e; target {target.ion_concentration_M} M")
+        F["ions"] = _f("ions", A, f"no ions; net charge {q:+.4f} e; target concentration {conc}")
 
     sim = res.simulation_evidence
     if sim:
@@ -299,6 +326,9 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
         st.forcefield = Path(topo.forcefield_dirs[0]).name
     elif len(res.forcefields) == 1:
         st.forcefield = next(iter(res.forcefields.values())).path.name
+    if target.expected_forcefield and st.forcefield and target.expected_forcefield != st.forcefield:
+        st.warnings.append(f"assembly target expects force field {target.expected_forcefield!r}; "
+                           f"the frontier uses {st.forcefield!r}")
     if sim:
         st.progress = Progress.SIMULATION_STARTED
         st.progress_evidence = sim
@@ -369,7 +399,13 @@ def _box_facet(view, comp, target: TargetOptions, F) -> None:
         note = " (triclinic: diagonal checked)"
     else:
         note = ""
-    if L.min() < 2 * target.cutoff_nm:
+    if target.box_vectors_nm is not None:
+        want = np.array(target.box_vectors_nm, float)
+        if np.abs(L - want).max() > target.box_tolerance_nm:
+            F["box_valid"] = _f("box_valid", I, f"box {L.round(3).tolist()} nm differs from the target box "
+                                f"{want.round(3).tolist()} nm{note}")
+            return
+    if target.cutoff_nm is not None and L.min() < 2 * target.cutoff_nm:
         F["box_valid"] = _f("box_valid", I, f"smallest box vector {L.min():.3f} nm < 2 x cutoff "
                             f"({2 * target.cutoff_nm} nm){note}")
         return
@@ -390,15 +426,18 @@ def _box_facet(view, comp, target: TargetOptions, F) -> None:
         normal = int(np.argmin(lext / L))
         axes = [normal]
         note += f" (membrane normal axis {'xyz'[normal]}; lateral axes periodic)"
-    short = [f"{'xyz'[a]}: extent {hi[a] - lo[a]:.2f} + 2x{target.box_padding_nm} > {L[a]:.2f}"
-             for a in axes if (hi[a] - lo[a]) + 2 * target.box_padding_nm > L[a] + 1e-6]
+    pad = target.box_padding_nm
+    short = [] if pad is None else [
+        f"{'xyz'[a]}: extent {hi[a] - lo[a]:.2f} + 2x{pad} > {L[a]:.2f}"
+        for a in axes if (hi[a] - lo[a]) + 2 * pad > L[a] + 1e-6]
     outside = [f"{'xyz'[a]}: [{lo[a]:.2f}, {hi[a]:.2f}] not within [0, {L[a]:.2f}]"
                for a in axes if lo[a] < -1e-3 or hi[a] > L[a] + 1e-3]
     if short or outside:
         F["box_valid"] = _f("box_valid", I, "; ".join(short + outside) + note)
     else:
-        F["box_valid"] = _f("box_valid", S, f"box {L.round(3).tolist()} nm leaves >= "
-                            f"{target.box_padding_nm} nm solvent padding{note}")
+        F["box_valid"] = _f("box_valid", S, f"box {L.round(3).tolist()} nm " + (
+            f"leaves >= {pad} nm solvent padding" if pad is not None else
+            "preserved (solute inside the box; no padding requirement in the target)") + note)
 
 
 FACET_ORDER = [

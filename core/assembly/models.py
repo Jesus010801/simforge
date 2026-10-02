@@ -271,6 +271,9 @@ class AssemblyPlan(BaseModel):
     blocking_reasons: list[str] = Field(default_factory=list)
     predicted_final_facets: dict[str, str] = Field(default_factory=dict)
     mermaid: str = ""
+    #: semantic fingerprint of the MolecularState this plan was derived from; an
+    #: executor may act on the plan only while the observed state still has it
+    state_fingerprint: Optional[str] = None
 
     @property
     def assembly_operations(self) -> list[PlannedOperation]:
@@ -283,7 +286,7 @@ class AssemblyPlan(BaseModel):
 
 class AssemblyManifest(BaseModel):
     schema_version: str = SCHEMA_VERSION
-    mode: str                                 # "dry-run" | "inspect"
+    mode: str                                 # "dry-run" | "inspect" | "execute" (one observation)
     root: str
     options: dict[str, Any] = Field(default_factory=dict)
     artifacts: list[ArtifactRecord]
@@ -295,3 +298,13 @@ class AssemblyManifest(BaseModel):
     transformations: list[dict[str, Any]] = Field(default_factory=list)   # empty in S1
     warnings: list[str] = Field(default_factory=list)
     environment: dict[str, Any] = Field(default_factory=dict)
+    # ── evidence beyond the files (S5; empty when no assembly workspace exists) ──
+    state_fingerprint: Optional[str] = None
+    frontier_fingerprints: dict[str, Optional[str]] = Field(default_factory=dict)
+    target: Optional[dict[str, Any]] = None
+    #: where the planning parameters came from: assembly_target | execute_unspecified |
+    #: explicit_flags | legacy_planning_defaults (S1 assumptions, not a user choice)
+    target_source: Optional[str] = None
+    attestations: list[dict[str, Any]] = Field(default_factory=list)
+    decision_answers: list[dict[str, Any]] = Field(default_factory=list)
+    lineage: list[dict[str, Any]] = Field(default_factory=list)

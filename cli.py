@@ -4402,6 +4402,9 @@ cli.command(name="campaign-build")(_campaign_build_fn)
 
 # ── Assembly reasoning (S1: read-only dry-run / inspect) ─────────────────────
 from core.assembly.cli import assemble_fn as _assemble_fn  # noqa: E402
+from core.assembly_execution.cli import install as _install_assemble_execute  # noqa: E402
+
+_install_assemble_execute()   # --execute handler; core.assembly itself never imports the executor
 
 cli.command(name="assemble")(_assemble_fn)
 
