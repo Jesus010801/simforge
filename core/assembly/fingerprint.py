@@ -56,7 +56,8 @@ def frontier_fingerprints(res) -> dict[str, Optional[str]]:
 
 def state_fingerprint(state: MolecularState, frontier: dict[str, Optional[str]], *,
                       attestations: list[str], decisions: dict[str, str], target_hash: str,
-                      relationships: Optional[list[str]] = None) -> tuple[str, dict[str, Any]]:
+                      relationships: Optional[list[str]] = None,
+                      pending_decisions: Optional[list[str]] = None) -> tuple[str, dict[str, Any]]:
     payload = {
         "schema": STATE_FP_SCHEMA,
         "progress": state.progress.value,
@@ -67,6 +68,7 @@ def state_fingerprint(state: MolecularState, frontier: dict[str, Optional[str]],
         "relationships": sorted(relationships or []),
         "attestations": sorted(attestations),
         "decisions": dict(sorted(decisions.items())),
+        "pending_decisions": sorted(pending_decisions or []),
         "target": target_hash,
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)

@@ -93,11 +93,11 @@ CATALOG: tuple[OperationSpec, ...] = (
                   primitive="core.gromacs.ions.add_ions"),
     OperationSpec("VALIDATE_ION_STATE", "validate ion state / net charge", OperationKind.VALIDATE,
                   ("topology_synchronized",), ("ions",), applies_to=frozenset({U}),
-                  primitive="topology_alignment.net_charge"),
+                  primitive="ion conformance to the assembly target (read-only)"),
     OperationSpec("GROMPP_PREFLIGHT", "final GROMACS preflight (grompp)", OperationKind.VALIDATE,
                   ("topology_validated", "topology_synchronized", "box_valid", "solvent",
                    "membrane_core_water", "ions"), ("preflight",), applies_to=frozenset({A, U}),
-                  primitive="core.system_validate._grompp_dry_run"),
+                  primitive="core.gromacs.preflight.grompp_preflight"),
 )
 
 

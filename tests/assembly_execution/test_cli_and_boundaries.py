@@ -42,13 +42,15 @@ def test_dry_run_with_decide_is_zero_write_even_with_a_workspace(unsolvated):
     assert not (unsolvated / ".simforge/assembly/assembly_decisions.yaml").exists()
 
 
-def test_execute_with_the_default_registry_is_unsupported_and_writes_nothing(unsolvated):
-    before = tree_hash(unsolvated)
-    res = runner.invoke(cli, ["assemble", str(unsolvated), "--execute"])
+def test_execute_stops_on_an_unsupported_operation_and_writes_nothing(tmp_path):
+    root = tmp_path / "pose"
+    _toy.build(root, ligand="pose")
+    before = tree_hash(root)
+    res = runner.invoke(cli, ["assemble", str(root), "--execute"])
     assert res.exit_code == 4, res.output
-    assert "unsupported_operation" in res.output and "SOLVATE" in res.output
+    assert "unsupported_operation" in res.output and "LIGAND" in res.output
     assert "active frontier" in res.output and "system.gro" in res.output
-    assert tree_hash(unsolvated) == before and not (unsolvated / ".simforge").exists()
+    assert tree_hash(root) == before and not (root / ".simforge").exists()
 
 
 def test_execute_on_a_started_simulation_is_zero_operations(tmp_path):
@@ -79,7 +81,7 @@ def test_target_replaces_legacy_flags(unsolvated, tmp_path):
     assert res.exit_code == 1
 
 
-def test_default_registry_binds_no_scientific_operation():
+def test_base_registry_binds_no_scientific_operation():
     reg = default_registry()
     assert reg.check() == []
     assert set(reg.operations()) == {s.name for s in CATALOG}
@@ -88,22 +90,40 @@ def test_default_registry_binds_no_scientific_operation():
     assert reg.get("PARAMETERIZE_LIGAND").kind == BindingKind.EXTERNAL
 
 
-def test_execute_cannot_load_any_mutating_primitive():
-    """Running the --execute path end to end imports no S2-S4 primitive module."""
+def test_execution_registry_binds_exactly_the_post_topology_tail():
+    from core.assembly_execution.real_bindings import BOUND_OPERATIONS, execution_registry
+    reg = execution_registry()
+    assert reg.check() == []
+    assert set(reg.operations()) == {s.name for s in CATALOG}            # full catalog coverage
+    bound = {s.name for s in CATALOG if reg.get(s.name).kind in (BindingKind.MUTATING, BindingKind.VALIDATING)}
+    assert bound == set(BOUND_OPERATIONS) == {
+        "SOLVATE", "VALIDATE_MEMBRANE_CORE_WATER", "CLEAN_MEMBRANE_CORE_WATER", "ADD_IONS",
+        "VALIDATE_ION_STATE", "GROMPP_PREFLIGHT"}
+    for name in ("GENERATE_PROTEIN_TOPOLOGY", "GENERATE_MEMBRANE_TOPOLOGY", "NORMALIZE_LIGAND_PARAMETERIZATION",
+                 "TRANSFER_LIGAND_POSE", "REPLACE_LIGAND_COORDINATES", "RESOLVE_ATOMTYPE_NAMESPACE",
+                 "ASSEMBLE_TOPOLOGY", "VALIDATE_TOPOLOGY", "NORMALIZE_BOX", "VALIDATE_BOX", "SYNCHRONIZE_TOPOLOGY"):
+        assert reg.get(name).kind == BindingKind.UNSUPPORTED, name
+    assert reg.get("PARAMETERIZE_LIGAND").kind == BindingKind.EXTERNAL
+
+
+def test_execute_never_reaches_ligand_or_box_primitives():
+    """A ligand project through --execute stops before loading any ligand / box primitive."""
     code = ("import sys, tempfile, pathlib\n"
             "from tests.assembly import _toy\n"
             "from typer.testing import CliRunner\n"
             "from cli import cli\n"
             "d = pathlib.Path(tempfile.mkdtemp()) / 'p'\n"
-            "_toy.build(d, ligand='integrated', water=0, master=True, membrane=False)\n"
+            "_toy.build(d, ligand='pose')\n"
             "r = CliRunner().invoke(cli, ['assemble', str(d), '--execute'])\n"
             "assert r.exit_code == 4, r.output\n"
-            "bad = sorted(m for m in sys.modules if m.startswith(('core.gromacs', 'core.ligand_ops', "
-            "'core.membrane_ops')))\n"
+            "bad = sorted(m for m in sys.modules if m.startswith(('core.ligand_ops', 'core.gromacs.box', "
+            "'core.gromacs.solvate', 'core.gromacs.ions', 'core.membrane_ops')))\n"
             "print('LOADED', bad)\n")
     out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True)
     assert out.returncode == 0, out.stderr[-2000:]
     assert "LOADED []" in out.stdout
+    src = (REPO / "core" / "assembly_execution" / "real_bindings.py").read_text()
+    assert "ligand_ops" not in src and "core.gromacs.box" not in src and "set_box" not in src
 
 
 def test_core_assembly_never_imports_execution_or_primitives():

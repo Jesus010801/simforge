@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -87,8 +88,12 @@ def _sidecar_edge(path: Path, layout: WorkspaceLayout) -> Optional[LineageEdge]:
         doc = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
-    if not (isinstance(doc, dict) and str(doc.get("schema_version", "")).startswith("simforge-op/")
-            and doc.get("operation") and doc.get("outputs")):
+    # any SimForge transaction sidecar (core.transaction.write_provenance): simforge-op/,
+    # simforge-gromacs-op/, simforge-membrane-water/ ... — validated by structure
+    if not (isinstance(doc, dict) and re.match(r"^simforge-[a-z-]+/\d", str(doc.get("schema_version", "")))
+            and doc.get("operation") and isinstance(doc.get("outputs"), list) and doc["outputs"]
+            and isinstance(doc.get("inputs"), list)
+            and all(isinstance(f, dict) and f.get("sha256") and f.get("path") for f in doc["outputs"])):
         return None
     inputs = tuple(sorted((str(f.get("role", "")), str(f.get("sha256", ""))) for f in doc.get("inputs", [])
                           if f.get("sha256")))

@@ -135,7 +135,11 @@ def reason(root: Path, options: Optional[AssembleOptions] = None, *,
     atts, att_warnings = read_attestations(layout)
     res.warnings.extend(att_warnings)
     target_model = options.target or (AssemblyTarget() if options.mode == "execute" else None)
-    att_verdicts = apply_attestations(state, frontier, layout.root, atts, target_model, layout)
+    environment = {}
+    if any("gromacs_version" in a.request for a, _ in atts):   # read-only tool query, only when needed
+        from core.provenance import gromacs_version
+        environment["gromacs_version"] = gromacs_version()
+    att_verdicts = apply_attestations(state, frontier, layout.root, atts, target_model, layout, environment)
     applied_ids = {v.id for v in att_verdicts if v.applied}
     applied = [a for a, _ in atts if a.id in applied_ids]
 
@@ -148,7 +152,8 @@ def reason(root: Path, options: Optional[AssembleOptions] = None, *,
     resolved = {d.id: d.resolved_key for d in res.decisions if d.resolved_key is not None}
     fp, _ = state_fingerprint(state, frontier, attestations=sorted(applied_ids), decisions=resolved,
                               target_hash=target_hash,
-                              relationships=sorted(lr.accepted for lr in res.ligands if lr.accepted))
+                              relationships=sorted(lr.accepted for lr in res.ligands if lr.accepted),
+                              pending_decisions=pending)
     plan.state_fingerprint = fp
 
     desired = desired_state()

@@ -83,6 +83,8 @@ def render_report(r: RunReport, console: Console) -> None:
             console.print(f"  {escape(d['id'])}: {escape(d['question'])}")
             for o in d["options"]:
                 console.print(f"     --decide {escape(d['id'])}={escape(o['key'])}   {escape(o['label'])}")
+            if d.get("answer_via"):
+                console.print(f"     answer via {escape(d['answer_via'])}")
     stale = [a for a in r.decision_answers if a.get("status") == "stale"]
     for a in stale:
         console.print(f"[yellow]stale decision answer ignored[/]: {escape(a['decision_id'])} — {escape(a['reason'])}")

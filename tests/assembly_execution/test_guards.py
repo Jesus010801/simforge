@@ -11,6 +11,7 @@ from core.assembly_execution.bindings import Binding, BindingKind, BoundCall
 from core.assembly_execution.executor import ExecuteOptions, execute
 from core.assembly_execution.models import OperationOutcome, StopReason
 from core.transaction.models import OpStatus
+from tests.assembly import _toy
 from tests.assembly_execution import _fake
 from tests.assembly_execution.conftest import journal, user_files
 
@@ -149,12 +150,15 @@ def test_returning_to_an_earlier_state_is_a_loop(membrane, monkeypatch):
     assert [it.state_fp[0] for it in r.iterations] == ["a", "b", "a"]
 
 
-def test_unsupported_operation_writes_nothing(unsolvated):
-    before = user_files(unsolvated)
-    r = execute(unsolvated)                                        # default registry: nothing bound
-    assert r.stop_reason == StopReason.UNSUPPORTED_OPERATION and "SOLVATE" in r.message
+def test_unsupported_operation_writes_nothing(tmp_path):
+    """The production registry: ligand operations are still not executable."""
+    root = tmp_path / "pose"
+    _toy.build(root, ligand="pose")
+    before = user_files(root)
+    r = execute(root)
+    assert r.stop_reason == StopReason.UNSUPPORTED_OPERATION and "LIGAND" in r.message
     assert r.operations_executed == 0 and not r.workspace_written
-    assert not (unsolvated / ".simforge").exists() and user_files(unsolvated) == before
+    assert not (root / ".simforge").exists() and user_files(root) == before
 
 
 def test_internal_error_is_never_reported_as_success(unsolvated, monkeypatch):

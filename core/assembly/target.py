@@ -49,16 +49,39 @@ class BoxTarget(_Frozen):
 
 class SolventTarget(_Frozen):
     mode: Literal["explicit", "none"] = "explicit"
-    water_model: Optional[str] = None           # None = infer from the topology, else a Decision
+    water_model: Optional[str] = None           # descriptive expectation only (checked, never applied)
+    #: water moleculetype of the topology to solvate with; None = the topology's single
+    #: water moleculetype (several -> Decision)
+    water_moleculetype: Optional[str] = None
+    #: placement template (GROMACS library name or path relative to the root); None = the
+    #: single structurally compatible GROMACS library template (none / several -> Decision)
+    water_coordinates: Optional[str] = None
 
 
 class IonTarget(_Frozen):
     neutralize: Optional[bool] = None
     concentration_M: Optional[float] = None     # 0.0 explicitly = neutral system without salt
+    #: how concentration is measured; genion -conc counts salt pairs per box volume
+    concentration_basis: Optional[Literal["box_volume"]] = None
     cation: Optional[str] = None
     anion: Optional[str] = None
     seed: Optional[int] = None
-    neutral_tolerance_e: float = 0.5
+    #: ionization run input: a path relative to the root, or the explicit choice
+    #: ``SIMFORGE_DEFAULT_IONIZATION`` (SimForge's PME genion protocol); None -> Decision
+    mdp: Optional[str] = None
+    neutral_tolerance_e: float = 0.5            # S1 reasoning heuristic only (legacy dry-run)
+    #: execution semantics: neutralization means an integral ion balance of exactly 0; the
+    #: remaining fractional residue (rounded partial charges) must stay within this
+    #: numerical-precision bound, is reported, and is never altered
+    residual_charge_tolerance_e: float = 0.01
+
+    @property
+    def explicit(self) -> bool:
+        """The target states ionic requirements beyond plain charge neutrality."""
+        return any(v is not None for v in (self.concentration_M, self.cation, self.anion))
+
+
+SIMFORGE_DEFAULT_IONIZATION = "SIMFORGE_DEFAULT_IONIZATION"
 
 
 class MembraneWaterTarget(_Frozen):
@@ -101,4 +124,6 @@ class AssemblyTarget(_Frozen):
             return dict(self.membrane_water.request)
         if facet == "preflight" and self.preflight.expected_warnings is not None:
             return {"expected_warnings": list(self.preflight.expected_warnings)}
+        if facet == "ions" and self.ions.explicit:
+            return {"target_ions": self.ions.model_dump(mode="json", exclude={"seed", "mdp"})}
         return {}

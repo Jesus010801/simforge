@@ -5,10 +5,12 @@ owns this registry; a binding may *cover* several catalog operations that one
 primitive performs in a single transaction (e.g. pose transfer + coordinate
 replacement).
 
-S5a binds **no** scientific operation: every catalog entry resolves to an
-``UnsupportedBinding`` (or ``ExternalBinding`` for work SimForge cannot do), so
-``simforge assemble --execute`` cannot reach any S2-S4 primitive.  Test
-bindings are injected through ``execute(..., registry=...)`` only.
+``default_registry()`` is the base: every catalog entry resolves to an
+``UnsupportedBinding`` (or ``ExternalBinding`` for work SimForge cannot do).
+``real_bindings.execution_registry()`` — what ``simforge assemble --execute``
+uses — overrides exactly the post-topology tail (S5b); everything else stays
+explicitly unsupported.  Test bindings are injected through
+``execute(..., registry=...)`` only.
 """
 from __future__ import annotations
 
@@ -70,6 +72,15 @@ class BoundCall:
 class Stop:
     reason: StopReason
     message: str
+    #: scientific choices the operation needs (``{id, question, options, answer_via}``);
+    #: a missing target parameter is a Decision, never a default
+    decisions: list[dict[str, Any]] = field(default_factory=list)
+
+
+def parameter_decision(field_path: str, question: str, options: Optional[list[dict]] = None) -> dict[str, Any]:
+    return {"id": f"target.{field_path}", "question": question, "context": "required by the next operation; "
+            "SimForge never invents it", "options": options or [], "answer_via": f"--target ({field_path})",
+            "blocking": True}
 
 
 class Binding:
@@ -82,6 +93,10 @@ class Binding:
     #: ``output_facts``); a static contract of the binding, never taken from a primitive's
     #: payload.  Must be a subset of what the covered catalog operations establish.
     attestable_facets: frozenset[str] = frozenset()
+    #: established facets whose truth is settled by a later *validation* of the
+    #: result (e.g. ions against the target): after this binding they must no longer
+    #: be ABSENT/INCONSISTENT, and may be UNKNOWN until that validation runs
+    deferred_facets: frozenset[str] = frozenset()
 
     def prepare(self, ctx: ExecutionContext) -> Union[BoundCall, Stop]:
         raise NotImplementedError
@@ -158,6 +173,9 @@ class Registry:
             extra = sorted(set(x.attestable_facets) - allowed)
             if extra:
                 problems.append(f"{x.operation}: may not attest {extra} (its operations establish {sorted(allowed)})")
+            extra = sorted(set(x.deferred_facets) - allowed)
+            if extra:
+                problems.append(f"{x.operation}: cannot defer {extra} (its operations establish {sorted(allowed)})")
         return problems
 
 

@@ -38,6 +38,9 @@ class TargetOptions:
     box_vectors_nm: Optional[tuple[float, float, float]] = None
     box_tolerance_nm: float = 1e-3
     expected_forcefield: Optional[str] = None
+    #: the target states ionic requirements (species / concentration): ions present
+    #: with a neutral system are UNKNOWN until validated against that target
+    ions_validation_required: bool = False
 
     @classmethod
     def from_target(cls, target) -> "TargetOptions":
@@ -48,7 +51,8 @@ class TargetOptions:
                    solvent_required=target.solvent.mode == "explicit",
                    box_vectors_nm=target.box.vectors_nm if target.box.mode == "fixed" else None,
                    box_tolerance_nm=target.box.tolerance_nm,
-                   expected_forcefield=target.forcefield)
+                   expected_forcefield=target.forcefield,
+                   ions_validation_required=target.ions.explicit)
 
 
 def _f(name, status, detail="", evidence=None) -> Facet:
@@ -307,6 +311,11 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
         F["ions"] = _f("ions", A, "unsolvated system")
     elif q is None:
         F["ions"] = _f("ions", U if comp.ions else A, "net charge unknown (no consistent topology)")
+    elif comp.ions and target.ions_validation_required:
+        # an explicit ion target decides conformance (integral balance, residue, species,
+        # concentration) — never a charge threshold
+        F["ions"] = _f("ions", U, f"{comp.ions} ions, net charge {q:+.4f} e; conformance to the assembly "
+                       "target (neutralization, species, concentration) not yet validated")
     elif abs(q) <= target.neutral_tolerance_e and (comp.ions or target.ion_concentration_M == 0):
         F["ions"] = _f("ions", S, f"net charge {q:+.4f} e with {comp.ions} ions"
                        + (" (non-integral residue reported, never altered)" if abs(q - round(q)) > 1e-3 else ""))

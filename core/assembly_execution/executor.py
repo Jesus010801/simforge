@@ -36,7 +36,7 @@ from core.assembly.pipeline import AssembleOptions, AssemblyReasoning, reason
 from core.assembly.target import AssemblyTarget
 from core.assembly_execution import journal as J
 from core.assembly_execution.bindings import (
-    Binding, BindingKind, BoundCall, ExecutionContext, Registry, Stop, default_registry,
+    Binding, BindingKind, BoundCall, ExecutionContext, Registry, Stop,
 )
 from core.assembly_execution.evidence import (
     derive_attestation, make_attestation, persist_answer, write_attestation,
@@ -189,11 +189,13 @@ def execute(root: Path, options: Optional[ExecuteOptions] = None, *, registry: O
     """Drive the project at ``root`` toward ``simulation_ready`` (see module docstring).
 
     ``registry`` is an internal/test seam: ``simforge assemble --execute`` always
-    uses ``default_registry()``."""
+    uses ``real_bindings.execution_registry()``."""
     options = options or ExecuteOptions()
     # execute mode reasons on persisted (fingerprint-bound) answers only; --decide is persisted first
     options = replace(options, assemble=replace(options.assemble, mode="execute", decisions={}))
-    registry = registry or default_registry()
+    if registry is None:
+        from core.assembly_execution.real_bindings import execution_registry
+        registry = execution_registry()
     problems = registry.check()
     if problems:
         raise ValueError("invalid binding registry: " + "; ".join(problems))
@@ -298,6 +300,10 @@ def _loop(run: _Run, obs: AssemblyReasoning, registry: Registry) -> AssemblyReas
                                run_id=run.run_id, target=opts.assemble.target)
         prep = binding.prepare(ctx)
         if isinstance(prep, Stop):
+            if prep.decisions:
+                report.decisions = prep.decisions
+                run.emit(J.Event.DECISION_REQUIRED, state_fp=obs.state_fp, operation=op.operation,
+                         decisions=[d["id"] for d in prep.decisions])
             raise _Stop(prep.reason, prep.message)
         call: BoundCall = prep
 
@@ -388,7 +394,8 @@ def _loop(run: _Run, obs: AssemblyReasoning, registry: Registry) -> AssemblyReas
             if binding.kind == BindingKind.VALIDATING:
                 missing = [p for p in expected if facets[p].status == U]
             else:
-                missing = [p for p in expected if facets[p].status not in (S, NA)]
+                missing = [p for p in expected if facets[p].status not in
+                           ((S, NA, U) if p in binding.deferred_facets else (S, NA))]
             rec.effect = {"expected": expected, "observed": {p: facets[p].status.value for p in expected},
                           "missing": missing}
             run.emit(J.Event.EFFECT_CHECK, op_seq=run.op_seq, operation=op.operation, state_fp=post.state_fp,

@@ -103,7 +103,8 @@ def read_attestations(layout: WorkspaceLayout) -> tuple[list[tuple[Attestation, 
     return out, warnings
 
 
-def validity(att: Attestation, frontier: dict[str, Optional[str]], root: Path, target=None) -> tuple[bool, str]:
+def validity(att: Attestation, frontier: dict[str, Optional[str]], root: Path, target=None,
+             environment: Optional[dict] = None) -> tuple[bool, str]:
     """Is ``att`` evidence about the *current* frontier (and the current target)?"""
     if att.status not in ATTESTABLE:
         return False, f"status {att.status.value} is not an attestable finding"
@@ -122,6 +123,13 @@ def validity(att: Attestation, frontier: dict[str, Optional[str]], root: Path, t
             cur = sha256_file(Path(root) / b.path)
             if cur != b.sha256:
                 return False, f"stale: {b.role} {b.path} " + ("missing" if cur is None else "changed")
+    tool = att.request.get("gromacs_version")
+    if tool is not None:
+        current = (environment or {}).get("gromacs_version")
+        if current is None:
+            return False, "attested with GROMACS; the current GROMACS version is unknown"
+        if current != tool:
+            return False, f"stale: attested with GROMACS {tool}, current {current}"
     if target is not None:
         for k, v in target.attestation_requirements(att.facet).items():
             if att.request.get(k) != v:
@@ -136,7 +144,8 @@ def validity(att: Attestation, frontier: dict[str, Optional[str]], root: Path, t
 
 def apply_attestations(state: MolecularState, frontier: dict[str, Optional[str]], root: Path,
                        attestations: list[tuple[Attestation, Path]], target=None,
-                       layout: Optional[WorkspaceLayout] = None) -> list[AttestationVerdict]:
+                       layout: Optional[WorkspaceLayout] = None,
+                       environment: Optional[dict] = None) -> list[AttestationVerdict]:
     """Resolve UNKNOWN facets from valid attestations.  Physical status always wins.
 
     Several valid attestations of one facet that disagree are not resolved (the
@@ -144,7 +153,7 @@ def apply_attestations(state: MolecularState, frontier: dict[str, Optional[str]]
     verdicts: list[AttestationVerdict] = []
     by_facet: dict[str, list[tuple[Attestation, AttestationVerdict]]] = {}
     for att, path in attestations:
-        ok, why = validity(att, frontier, root, target)
+        ok, why = validity(att, frontier, root, target, environment)
         v = AttestationVerdict(id=att.id, facet=att.facet, status=att.status.value,
                                file=layout.rel(path) if layout else str(path), valid=ok, reason=why)
         verdicts.append(v)
