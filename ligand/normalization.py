@@ -212,3 +212,7 @@ def _rewrite_itp(
         out.append(line)
 
     dest.write_text("\n".join(out) + "\n")
+
+
+#: public name for reuse by core.ligand_ops (moleculetype/residue-name identity rewrite only)
+rewrite_itp_identity = _rewrite_itp

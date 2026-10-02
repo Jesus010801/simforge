@@ -602,6 +602,8 @@ def inject_components_into_master_topol(
     topol_path: str | Path,
     atomtypes_itp_name: str,
     components: list[tuple[str, str, int]],
+    *,
+    insertion_points: Optional[tuple[int, int, int]] = None,
 ) -> None:
     """
     Patch a pdb2gmx master topol.top in-place to include N components.
@@ -616,6 +618,11 @@ def inject_components_into_master_topol(
     3. Append one molecule entry per component to [ molecules ], in order,
        after all protein entries and before any solvent/ion entries.
 
+    ``insertion_points`` — optional explicit ``(after_forcefield_include_line,
+    after_component_include_line, molecules_insert_before_line)`` (0-based line
+    indices) computed by the caller from resolved topology/coordinate order;
+    when given, the filename/position heuristics above are not used.
+
     Raises:
         ValueError if the forcefield include or a per-chain include are not
         found (indicates this is not a valid master-mode topol.top).
@@ -623,7 +630,10 @@ def inject_components_into_master_topol(
     topol_path = Path(topol_path)
     orig_lines = topol_path.read_text().splitlines()
 
-    ff_idx, last_chain_idx, mol_insert_before = _scan_master_topol_insertion_points(orig_lines)
+    if insertion_points is not None:
+        ff_idx, last_chain_idx, mol_insert_before = insertion_points
+    else:
+        ff_idx, last_chain_idx, mol_insert_before = _scan_master_topol_insertion_points(orig_lines)
 
     new_lines: list[str] = []
     for i, line in enumerate(orig_lines):
