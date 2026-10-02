@@ -4,7 +4,8 @@ Each operation states which state predicates (facet names) it ``requires``,
 which it ``establishes`` and which it ``invalidates``.  The planner derives
 the sequence from these declarations only — the catalog order is irrelevant
 (ties are broken by operation name).  ``primitive`` names the existing
-SimForge function a later slice will bind; it is documentation in S1.
+SimForge function a later slice will bind; it is documentation only — nothing
+in ``core.assembly`` imports or calls it (S1 stays read-only).
 
 ``applies_to`` says which facet statuses an operation may change:
 construct ops act on ABSENT facets, repair ops also on INCONSISTENT ones, and
@@ -70,12 +71,12 @@ CATALOG: tuple[OperationSpec, ...] = (
                   applies_to=frozenset({A, U}), primitive="core.system_validate.validate_system_dir"),
     OperationSpec("NORMALIZE_BOX", "normalize geometry / simulation box", OperationKind.REPAIR,
                   ("ligand_pose_geometry",), ("box_valid",), ("preflight",),
-                  applies_to=frozenset({A, I}), primitive="gmx editconf (S2)"),
+                  applies_to=frozenset({A, I}), primitive="core.gromacs.box.set_box"),
     OperationSpec("VALIDATE_BOX", "validate simulation box", OperationKind.VALIDATE,
                   (), ("box_valid",), applies_to=frozenset({U}), primitive="box/coordinate checks"),
     OperationSpec("SOLVATE", "solvate", OperationKind.CONSTRUCT,
                   ("box_valid", "topology_validated"), ("solvent",),
-                  ("membrane_core_water", "ions", "preflight"), primitive="gmx solvate (S2)"),
+                  ("membrane_core_water", "ions", "preflight"), primitive="core.gromacs.solvate.solvate"),
     OperationSpec("CLEAN_MEMBRANE_CORE_WATER", "clean invalid membrane-core water", OperationKind.REPAIR,
                   ("solvent",), ("membrane_core_water",), ("topology_synchronized", "ions", "preflight"),
                   applies_to=frozenset({A, I}),
@@ -90,7 +91,7 @@ CATALOG: tuple[OperationSpec, ...] = (
                   primitive="validators.topology_sync.sync_topology_molecule_count"),
     OperationSpec("ADD_IONS", "add ions", OperationKind.CONSTRUCT,
                   ("solvent", "topology_synchronized", "membrane_core_water"), ("ions",), ("preflight",),
-                  primitive="gmx genion (S2)"),
+                  primitive="core.gromacs.ions.add_ions"),
     OperationSpec("VALIDATE_ION_STATE", "validate ion state / net charge", OperationKind.VALIDATE,
                   ("topology_synchronized",), ("ions",), applies_to=frozenset({U}),
                   primitive="topology_alignment.net_charge"),
