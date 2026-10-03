@@ -100,7 +100,8 @@ def _target_options(options: AssembleOptions) -> tuple[TargetOptions, str, Optio
 def _resolve(root: Path, options: AssembleOptions, decisions: dict[str, str], lineage: Lineage,
              listdir) -> Resolution:
     disc = discover(Path(root), listdir=listdir)
-    return resolve(disc, ResolverOptions(allow_order_mapping=options.allow_order_mapping,
+    order = options.allow_order_mapping or bool(options.target and options.target.ligand.allow_order_mapping)
+    return resolve(disc, ResolverOptions(allow_order_mapping=order,
                                          fit_threshold_nm=options.fit_threshold_nm,
                                          pose_transfer_threshold_nm=options.pose_transfer_threshold_nm,
                                          decisions=dict(decisions), lineage=lineage))
@@ -152,7 +153,8 @@ def reason(root: Path, options: Optional[AssembleOptions] = None, *,
     resolved = {d.id: d.resolved_key for d in res.decisions if d.resolved_key is not None}
     fp, _ = state_fingerprint(state, frontier, attestations=sorted(applied_ids), decisions=resolved,
                               target_hash=target_hash,
-                              relationships=sorted(lr.accepted for lr in res.ligands if lr.accepted),
+                              relationships=sorted(_relationship_identity(res, lr.accepted)
+                                                   for lr in res.ligands if lr.accepted),
                               pending_decisions=pending)
     plan.state_fingerprint = fp
 
@@ -191,6 +193,14 @@ def reason(root: Path, options: Optional[AssembleOptions] = None, *,
     return AssemblyReasoning(manifest=manifest, resolution=res, state_fp=fp, frontier=frontier,
                              attestations=att_verdicts, applied_attestations=applied, answers=verdicts,
                              lineage=lineage, target_hash=target_hash)
+
+
+def _relationship_identity(res: Resolution, rid: str) -> str:
+    """Accepted relationship + the content id of the parameterized geometry it maps through
+    (the mapping's sources are part of the semantic state)."""
+    rel = next((r for r in res.relationships if r.id == rid), None)
+    geo = (rel.details.get("parameterization") or {}).get("geometry_artifact") if rel else None
+    return f"{rid}|{geo}"
 
 
 def _verify_answers(res: Resolution, persisted: dict, ephemeral: dict[str, str]) -> tuple[list[AnswerVerdict], list[str]]:

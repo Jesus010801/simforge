@@ -77,6 +77,14 @@ class Stop:
     decisions: list[dict[str, Any]] = field(default_factory=list)
 
 
+@dataclass
+class Stale:
+    """The binding was prepared against an observation whose relevant artifacts no longer
+    match the files (e.g. a ligand mapping's bound fingerprints changed): do not execute,
+    re-observe and re-plan.  Not a failure; cycles are bounded by the executor's guards."""
+    message: str
+
+
 def parameter_decision(field_path: str, question: str, options: Optional[list[dict]] = None) -> dict[str, Any]:
     return {"id": f"target.{field_path}", "question": question, "context": "required by the next operation; "
             "SimForge never invents it", "options": options or [], "answer_via": f"--target ({field_path})",
@@ -98,7 +106,7 @@ class Binding:
     #: be ABSENT/INCONSISTENT, and may be UNKNOWN until that validation runs
     deferred_facets: frozenset[str] = frozenset()
 
-    def prepare(self, ctx: ExecutionContext) -> Union[BoundCall, Stop]:
+    def prepare(self, ctx: ExecutionContext) -> Union[BoundCall, Stop, "Stale"]:
         raise NotImplementedError
 
     def run(self, call: BoundCall, ctx: ExecutionContext) -> OperationOutcome:

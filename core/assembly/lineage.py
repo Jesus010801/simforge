@@ -26,6 +26,21 @@ from core.provenance import sha256_file
 
 SIDECAR_SUFFIX = ".provenance.json"
 
+#: Operations whose verified sidecar *proves* that an output is the same molecular
+#: component as its input (only representation changed), with the blocking postchecks
+#: that must all have passed for that claim.  A descendant supersedes its ancestor as a
+#: component source ONLY through such an edge — never because it is "newer".
+#:   prepare_ligand_parameterization: charges, masses, atom names, atomtype parameters,
+#:   bonded/linked terms (every non-type line byte-identical) and one moleculetype kept
+IDENTITY_PRESERVING: dict[str, frozenset[str]] = {
+    "prepare_ligand_parameterization": frozenset({
+        "single_moleculetype", "charges_unchanged", "masses_and_names_unchanged", "atomtype_parameters_unchanged",
+        "atoms_use_renamed_types", "atomtype_references_resolve", "no_conflicting_definitions",
+        "other_lines_byte_identical"}),
+}
+#: output roles of one transaction that form a component + companion pair
+COMPANION_ROLES: dict[str, str] = {"output_itp": "output_atomtypes"}
+
 
 @dataclass(frozen=True)
 class LineageEdge:
@@ -36,6 +51,23 @@ class LineageEdge:
     origin: str                                         # sidecar path / journal run id
     verified: bool
     reason: str = ""
+    status: str = ""                                    # recorded result status ("succeeded", ...)
+    checks: tuple[tuple[str, bool], ...] = ()           # recorded postchecks (name, passed)
+
+    def identity_preserving(self) -> tuple[bool, str]:
+        """Does this verified edge prove that its outputs are the same component as its inputs?"""
+        required = IDENTITY_PRESERVING.get(self.operation)
+        if required is None:
+            return False, f"{self.operation} is not an identity-preserving operation"
+        if not self.verified:
+            return False, f"lineage not verified ({self.reason})"
+        if self.source != "sidecar" or self.status != "succeeded":
+            return False, f"no succeeded provenance sidecar ({self.source}, {self.status or 'unknown status'})"
+        passed = {n for n, ok in self.checks if ok}
+        missing = sorted(required - passed)
+        if missing:
+            return False, f"identity postchecks not passed: {missing}"
+        return True, ""
 
     @property
     def input_shas(self) -> set[str]:
@@ -54,6 +86,27 @@ class Lineage:
     @property
     def verified(self) -> list[LineageEdge]:
         return [e for e in self.edges if e.verified]
+
+    def identity_chain(self, ancestor_sha: str, descendant_sha: str) -> tuple[Optional[list[LineageEdge]], str]:
+        """A verified chain ancestor -> descendant made only of identity-preserving edges."""
+        chain = self.path_between(ancestor_sha, descendant_sha)
+        if not chain:
+            return None, "no verified lineage between them"
+        for e in chain:
+            ok, why = e.identity_preserving()
+            if not ok:
+                return None, why
+        return chain, ""
+
+    def companions(self) -> dict[str, tuple[str, str]]:
+        """component sha -> (companion sha, companion path), from the outputs of one verified edge."""
+        out: dict[str, tuple[str, str]] = {}
+        for e in self.verified:
+            by_role = {r: (p, s) for r, p, s in e.outputs}
+            for main, comp in COMPANION_ROLES.items():
+                if main in by_role and comp in by_role:
+                    out[by_role[main][1]] = (by_role[comp][1], by_role[comp][0])
+        return out
 
     def path_between(self, ancestor_sha: str, descendant_sha: str) -> Optional[list[LineageEdge]]:
         """Chain of verified edges leading from ``ancestor_sha`` to ``descendant_sha``."""
@@ -107,8 +160,12 @@ def _sidecar_edge(path: Path, layout: WorkspaceLayout) -> Optional[LineageEdge]:
             verified, reason = False, f"output {rel} missing"
         elif cur != f.get("sha256"):
             verified, reason = False, f"output {rel} modified after the operation (hash differs from provenance)"
+    checks = tuple((str(c.get("name", "")), bool(c.get("passed"))) for c in doc.get("checks", [])
+                   if isinstance(c, dict) and c.get("severity", "blocking") == "blocking")
+    status = str((doc.get("result") or {}).get("status", ""))
     return LineageEdge(operation=str(doc["operation"]), inputs=inputs, outputs=tuple(sorted(outs)),
-                       source="sidecar", origin=layout.rel(path), verified=verified, reason=reason)
+                       source="sidecar", origin=layout.rel(path), verified=verified, reason=reason,
+                       status=status, checks=checks)
 
 
 def _journal_edges(layout: WorkspaceLayout) -> tuple[list[LineageEdge], list[str]]:

@@ -36,7 +36,7 @@ from core.assembly.pipeline import AssembleOptions, AssemblyReasoning, reason
 from core.assembly.target import AssemblyTarget
 from core.assembly_execution import journal as J
 from core.assembly_execution.bindings import (
-    Binding, BindingKind, BoundCall, ExecutionContext, Registry, Stop,
+    Binding, BindingKind, BoundCall, ExecutionContext, Registry, Stale, Stop,
 )
 from core.assembly_execution.evidence import (
     derive_attestation, make_attestation, persist_answer, write_attestation,
@@ -299,6 +299,11 @@ def _loop(run: _Run, obs: AssemblyReasoning, registry: Registry) -> AssemblyReas
         ctx = ExecutionContext(root=run.root, workspace=run.ws, observation=obs, operation=op,
                                run_id=run.run_id, target=opts.assemble.target)
         prep = binding.prepare(ctx)
+        if isinstance(prep, Stale):
+            rec.note = f"binding inputs stale ({prep.message}); re-observing"
+            run.emit(J.Event.PLAN_STALE, state_fp=obs.state_fp, operation=op.operation, reason=prep.message)
+            obs = run.observe("binding inputs stale")
+            continue
         if isinstance(prep, Stop):
             if prep.decisions:
                 report.decisions = prep.decisions

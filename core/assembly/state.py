@@ -147,7 +147,7 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
         st.ligands.append(LigandState(
             component_id=lid, residue_name=sm.resname, residue_number=sm.resnum, atom_count=sm.n_atoms,
             heavy_atoms=sm.heavy_atoms, hydrogens=sm.hydrogens,
-            pose_kind="parameterized_geometry" if lr.covered else "coordinates_only",
+            pose_kind="parameterized_geometry" if lr.covered or _complete_geometry(lr, view) else "coordinates_only",
             topology_covered=lr.covered, parameterization=lr.accepted,
             parameterization_molecule=lr.covering_moleculetype or (lr.accepted_moleculetype.name
                                                                    if lr.accepted_moleculetype else None)))
@@ -232,6 +232,14 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
                 pose.append(S); ppose.append(S)
                 gnotes.append(f"{lid}: full parameterized geometry in the frontier")
                 pnotes.append(f"{lid}: integrated")
+                continue
+            if _complete_geometry(lr, view):
+                # the frontier already holds the full parameterized atom sequence (e.g. placed by
+                # place_ligand); the pose IS these coordinates — only topology integration is pending
+                pose.append(S); ppose.append(S)
+                gnotes.append(f"{lid}: complete parameterized geometry ({lr.molecule.n_atoms} atoms) in the "
+                              "frontier; topology integration pending")
+                pnotes.append(f"{lid}: pose defined by the frontier coordinates")
                 continue
             pose.append(A)
             gnotes.append(f"{lid}: coordinate-only pose ({lr.molecule.n_atoms} atoms, "
@@ -354,6 +362,15 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
     return st
 
 
+def _complete_geometry(lr, view) -> bool:
+    """The frontier residue carries exactly the accepted moleculetype's atom sequence."""
+    mt = lr.accepted_moleculetype
+    sm = lr.molecule
+    if mt is None or not lr.accepted or sm.n_atoms != mt.n_atoms:
+        return False
+    return [n[:5] for n in view.atomname[sm.start:sm.end]] == [a.name[:5] for a in mt.atoms]
+
+
 def _atomtype_facet(res: Resolution, st: MolecularState) -> None:
     F = st.facets
     pending = [lr for lr in res.ligands if not lr.covered and lr.accepted_artifact]
@@ -384,6 +401,15 @@ def _atomtype_facet(res: Resolution, st: MolecularState) -> None:
     for lr in pending:
         t = res.topologies[lr.accepted_artifact]
         own = {k: v for k, v in t.atomtypes.items()}
+        comp = res.companions.get(lr.accepted_artifact)           # proven by provenance, not by name
+        if comp is not None and comp in res.topologies:
+            own.update(res.topologies[comp].atomtypes)
+        elif not t.inline_atomtypes:
+            used = {a.atype for a in lr.accepted_moleculetype.atoms} if lr.accepted_moleculetype else set()
+            if used - set(ref):
+                F["atomtype_namespace"] = _f("atomtype_namespace", U, f"{lr.accepted_moleculetype.name}: atomtypes "
+                                             "are defined in no file this state can attribute to the component")
+                return
         c, b = atomtype_collisions(own, ref)
         collisions += c; benign += b
         if c:

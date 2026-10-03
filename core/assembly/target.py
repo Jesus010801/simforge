@@ -56,6 +56,9 @@ class SolventTarget(_Frozen):
     #: placement template (GROMACS library name or path relative to the root); None = the
     #: single structurally compatible GROMACS library template (none / several -> Decision)
     water_coordinates: Optional[str] = None
+    #: water-model include for a *composed* master topology (e.g. "<ff>.ff/tip3p.itp",
+    #: relative to the root); None -> Decision when composition needs it
+    water_include: Optional[str] = None
 
 
 class IonTarget(_Frozen):
@@ -69,6 +72,8 @@ class IonTarget(_Frozen):
     #: ionization run input: a path relative to the root, or the explicit choice
     #: ``SIMFORGE_DEFAULT_IONIZATION`` (SimForge's PME genion protocol); None -> Decision
     mdp: Optional[str] = None
+    #: ion-definition include for a *composed* master topology; None -> Decision when needed
+    include: Optional[str] = None
     neutral_tolerance_e: float = 0.5            # S1 reasoning heuristic only (legacy dry-run)
     #: execution semantics: neutralization means an integral ion balance of exactly 0; the
     #: remaining fractional residue (rounded partial charges) must stay within this
@@ -82,6 +87,15 @@ class IonTarget(_Frozen):
 
 
 SIMFORGE_DEFAULT_IONIZATION = "SIMFORGE_DEFAULT_IONIZATION"
+
+
+class LigandTarget(_Frozen):
+    """Ligand preparation policy (S3 conventions).  ``moleculetype_name`` is required only
+    when the parameterization carries a generic name (LigParGen UNK/LIG/MOL/...)."""
+    namespace_policy: Literal["component", "colliding"] = "component"
+    moleculetype_name: Optional[str] = None
+    velocity_policy: Literal["reject", "drop_all"] = "reject"
+    allow_order_mapping: bool = False
 
 
 class MembraneWaterTarget(_Frozen):
@@ -100,6 +114,7 @@ class AssemblyTarget(_Frozen):
     box: BoxTarget = Field(default_factory=BoxTarget)
     solvent: SolventTarget = Field(default_factory=SolventTarget)
     ions: IonTarget = Field(default_factory=IonTarget)
+    ligand: LigandTarget = Field(default_factory=LigandTarget)
     membrane_water: MembraneWaterTarget = Field(default_factory=MembraneWaterTarget)
     preflight: PreflightTarget = Field(default_factory=PreflightTarget)
     forcefield: Optional[str] = None            # expectation only (checked, never applied)

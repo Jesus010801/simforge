@@ -1,5 +1,6 @@
 """Real bindings for the post-topology tail (S5b).
 
+    (ligand path: see ``ligand_bindings``)
     SOLVATE                       -> core.gromacs.solvate.solvate
     VALIDATE_MEMBRANE_CORE_WATER  -> core.membrane_ops.classify_membrane_water   (read-only)
     CLEAN_MEMBRANE_CORE_WATER     -> core.membrane_ops.clean_membrane_water
@@ -545,15 +546,22 @@ class GromppPreflightBinding(Binding):
 # registry
 # ═══════════════════════════════════════════════════════════════════════════════
 
-#: the exact S5b scope — everything else stays UNSUPPORTED / EXTERNAL
+#: the exact executable scope (S5b tail + S5c ligand path) — everything else stays
+#: UNSUPPORTED / EXTERNAL (topology generation, box mutation, sync repair, ...)
 BOUND_OPERATIONS = ("SOLVATE", "VALIDATE_MEMBRANE_CORE_WATER", "CLEAN_MEMBRANE_CORE_WATER", "ADD_IONS",
-                    "VALIDATE_ION_STATE", "GROMPP_PREFLIGHT")
+                    "VALIDATE_ION_STATE", "GROMPP_PREFLIGHT",
+                    "NORMALIZE_LIGAND_PARAMETERIZATION", "RESOLVE_ATOMTYPE_NAMESPACE", "TRANSFER_LIGAND_POSE",
+                    "REPLACE_LIGAND_COORDINATES", "ASSEMBLE_TOPOLOGY")
 
 
 def execution_registry() -> Registry:
     """The registry ``simforge assemble --execute`` uses (fresh per run: the
     classification cache never outlives one execution)."""
+    from core.assembly_execution.ligand_bindings import (
+        AssembleTopologyBinding, PlaceLigandBinding, PrepareParameterizationBinding,
+    )
     cache = _ClassificationCache()
     return default_registry().with_bindings(
         SolvateBinding(), ValidateMembraneCoreWaterBinding(cache), CleanMembraneCoreWaterBinding(cache),
-        AddIonsBinding(), ValidateIonStateBinding(), GromppPreflightBinding())
+        AddIonsBinding(), ValidateIonStateBinding(), GromppPreflightBinding(),
+        PrepareParameterizationBinding(), PlaceLigandBinding(), AssembleTopologyBinding())

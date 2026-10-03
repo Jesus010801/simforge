@@ -97,6 +97,11 @@ class Resolution:
     decisions: list[Decision] = field(default_factory=list)
     ligands: list[LigandResolution] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    #: component artifact id -> companion artifact id (e.g. ligand ITP -> its atomtypes ITP),
+    #: proven by the outputs of one verified provenance sidecar — never by file names
+    companions: dict[str, str] = field(default_factory=dict)
+    #: superseded component artifact id -> reason (identity-preserving verified lineage)
+    superseded_components: dict[str, str] = field(default_factory=dict)
 
     def record(self, aid: str):
         return self.discovery.by_id(aid).record
@@ -632,6 +637,8 @@ def _resolve_ligands(res: Resolution) -> None:
                 weaker.append((aid, mt, rep, rid))
 
         did = f"ligand_parameterization:{sm.resname}{sm.resnum}"
+        if len(accepted) > 1 and len({equivalence_key(mt) for _, mt, _, _ in accepted}) > 1:
+            accepted = _component_lineage(res, accepted)
         if len(accepted) == 1:
             aid, mt, _, rid = accepted[0]
             lr.accepted, lr.accepted_moleculetype, lr.accepted_artifact = rid, mt, aid
@@ -646,6 +653,58 @@ def _resolve_ligands(res: Resolution) -> None:
         elif weaker:
             _ligand_decision(res, lr, did, weaker, "A parameterization is compatible with this pose "
                              "only at reduced confidence (no high-confidence mapping).")
+
+
+def _component_lineage(res: Resolution, cands: list) -> list:
+    """Policy B: a candidate parameterization is superseded by another candidate only when
+    the other one descends from it through verified, identity-preserving provenance
+    (current hashes match the sidecar, the operation is declared identity-preserving and
+    all its identity postchecks passed).  Anything else stays a Decision: in particular
+    an unrelated third candidate keeps the ambiguity, and "newer" never wins."""
+    lin = res.options.lineage
+    if lin is None:
+        return cands
+    shas = {c[0]: _sha(res, c[0]) for c in cands}
+    keep, dropped = [], {}
+    for c in cands:
+        for d in cands:
+            if d[0] == c[0] or shas[d[0]] == shas[c[0]]:
+                continue
+            chain, _ = lin.identity_chain(shas[c[0]], shas[d[0]])
+            if chain:
+                dropped[c[0]] = (f"superseded as a component source by {res.record(d[0]).path}: verified, "
+                                 "identity-preserving " + " -> ".join(f"{e.operation} [{e.origin}]" for e in chain))
+                break
+        else:
+            keep.append(c)
+    if len(keep) != 1:                          # zero (cycle) or several unrelated: never guess
+        return cands
+    for aid, why in dropped.items():
+        res.superseded_components[aid] = why
+    return keep
+
+
+def current_definitions(res: Resolution, moleculetype: str) -> list[str]:
+    """Topology artifacts currently defining ``moleculetype``: candidates superseded by an
+    identity-preserving verified descendant among them are excluded (policy B)."""
+    aids = sorted({aid for aid, mt in res.library if mt.name == moleculetype and aid in res.topologies})
+    cands = [(aid, None, None, None) for aid in aids]
+    if len(cands) > 1:
+        cands = _component_lineage(res, cands)
+    return [c[0] for c in cands]
+
+
+def _companions(res: Resolution) -> None:
+    lin = res.options.lineage
+    if lin is None:
+        return
+    by_sha: dict[str, str] = {}
+    for a in res.discovery.artifacts:
+        if a.record.status != ArtifactStatus.DUPLICATE:
+            by_sha.setdefault(_sha(res, a.record.id), a.record.id)
+    for main_sha, (comp_sha, _) in lin.companions().items():
+        if main_sha in by_sha and comp_sha in by_sha:
+            res.companions[by_sha[main_sha]] = by_sha[comp_sha]
 
 
 def _ligand_decision(res: Resolution, lr: LigandResolution, did: str, cands: list, context: str) -> None:
@@ -678,6 +737,16 @@ def _finalize_statuses(res: Resolution) -> None:
     if topo is not None:
         used_files |= set(topo.files_read)
     geometry_subjects = {r.subject for r in res.relationships if r.kind == "parameterization_geometry"}
+    for aid, why in res.superseded_components.items():
+        rec = res.record(aid)
+        rec.status, rec.status_reason = ArtifactStatus.SUPERSEDED, why
+    companion_of = {c: m for m, c in res.companions.items()}
+    for a in res.discovery.artifacts:
+        rec = a.record
+        if rec.id in companion_of and rec.status == ArtifactStatus.UNRESOLVED and not rec.status_reason:
+            rec.status = ArtifactStatus.COMPONENT_SOURCE
+            rec.status_reason = (f"companion of {res.record(companion_of[rec.id]).path} "
+                                 "(outputs of one verified provenance sidecar)")
     for a in res.discovery.artifacts:
         rec = a.record
         if rec.status != ArtifactStatus.UNRESOLVED or rec.status_reason:
@@ -711,6 +780,7 @@ def resolve(discovery: Discovery, options: Optional[ResolverOptions] = None) -> 
     _select_frontier(res)
     _select_topology(res)
     _simulation_evidence(res)
+    _companions(res)
     _resolve_ligands(res)
     _finalize_statuses(res)
     return res
