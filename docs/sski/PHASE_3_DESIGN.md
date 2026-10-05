@@ -483,3 +483,384 @@ Proposed and must be accepted, and a separate explicit user authorization is
 still required before implementation. Incidental choices such as fanout depth
 and the specific cross-process locking primitive may be selected during
 implementation only if they meet the observable contract in §12 and are tested.
+
+## 26. Phase 3 implementation audit and validation ledger (2026-10-02)
+
+Implementation was explicitly authorized by the user on branch
+`feat/sski-phase3-artifacts`, starting from clean HEAD
+`3d53c6cccced3f33f955f52ec398b030c71c2ec5`. ADR-012 is Accepted;
+the proposal-era status wording above describes the original design pass, not
+its subsequent acceptance. No architectural decision above was redesigned.
+
+### Files and scope
+
+Created exactly the three production files and seven test files in §22. This
+section is the implementation audit/ledger within the allowlisted design file.
+ADR-012 is unchanged. No separate audit file or implementation-plan update is
+allowlisted by §22, so `09_IMPLEMENTATION_PLAN.md` remains unchanged. This is an
+explicit resolution of the request to keep all edits within the exact design
+allowlist. Phase 1/2 production, tests, exports, and project configuration remain
+unchanged. Nothing was staged or committed.
+
+### Implemented public contract
+
+`ArtifactRegistry` in `storage.artifact_registry` defines exactly:
+
+```python
+register(reference: ArtifactRef, content: bytes) -> ArtifactRef
+get_ref(artifact_id: EntityId) -> ArtifactRef
+read(artifact_id: EntityId) -> bytes
+verify(artifact_id: EntityId) -> ArtifactRef
+```
+
+`InMemoryArtifactRegistry()` and
+`FilesystemArtifactRegistry(root: str | os.PathLike[str])` implement those four
+operations. No additional public operation, registry revision, or mutable head
+exists. Inputs are revalidated through the frozen public Phase 1 contracts.
+Exact `bytes` only is enforced, including rejection of subclasses and buffers.
+
+The error hierarchy is `ArtifactRegistryError` with these direct subclasses:
+
+| Class | Category |
+|---|---|
+| `InvalidArtifactOperationError` | `INVALID_ARGUMENT` |
+| `ArtifactNotFoundError` | `NOT_FOUND` |
+| `ArtifactBindingConflictError` | `BINDING_CONFLICT` |
+| `ArtifactIntegrityError` | `INTEGRITY_FAILURE` |
+| `ArtifactStorageIOError` | `STORAGE_IO_FAILURE` |
+
+The base exposes `category`, `reason`, `artifact_id`, and `field_path`.
+Conflicts expose `existing_reference` and `requested_reference`. Integrity
+errors expose `expected_digest`, `actual_digest`, `expected_size`, and
+`actual_size` when applicable. I/O errors expose `operation` (`initialize`,
+`register`, `get_ref`, `read`, or `verify`) and chain the original `OSError`.
+Unrelated programming exceptions propagate. Invalid inputs have argument field
+paths (`reference`, `artifact_id`, `content`, or `root`). Python call-signature
+misuse remains `TypeError`.
+
+### Storage, identity, and integrity
+
+The memory backend owns per-instance binding/blob dictionaries, a per-instance
+`RLock`, and immutable bytes. It prepares replacement dictionaries before one
+atomic state assignment under the lock. Bindings are canonical bytes; returned
+references are reconstructed, so even deliberate bypass mutation of a returned
+Pydantic object cannot change stored state.
+
+The POSIX filesystem layout is:
+
+```text
+<root>/blobs/<lowercase-content-sha256>
+<root>/bindings/<sha256-of-canonical-EntityId-string-UTF8>
+<root>/private/lock
+<root>/private/<exclusive-random-temporary-name>
+```
+
+The binding filename hash is storage bookkeeping, not artifact identity.
+`artifact_id` remains caller-provided. Exact canonical
+`ArtifactRef.to_canonical_bytes()` bytes are persisted without an alternate
+serialization envelope. Loads decode, revalidate, check the requested ID, and
+check exact canonical bytes. Equal content under different IDs shares a blob.
+Metadata participates only in exact reference/binding equality.
+
+Writers stage complete bytes and binding metadata, then take root-scoped
+`fcntl.flock(LOCK_EX)` on a separately opened coordination descriptor. They
+recheck the binding and blob under the lock. Same-filesystem `os.link` publishes
+complete temporary files atomically without replacement. **Binding publication
+is the logical commit point.** Readers need no lock because committed files are
+immutable and complete. A process closing/exiting releases its lock. Independent
+instances/processes sharing a root use the same coordination file.
+
+Occupied blob bytes are compared exactly: equal bytes are reused; unequal bytes
+raise `HASH_COLLISION` without overwrite. Exact complete-reference replay succeeds;
+a changed reference under an existing ID raises binding conflict. Existing
+bindings with missing/corrupt content are not repaired by replay. `read` and
+`verify` check binding, blob existence, digest, and optional size before success.
+`verify` returns the bound reference, never a boolean. Integrity reasons exercised
+include `DIGEST_MISMATCH`, `SIZE_MISMATCH`, `CORRUPT_BINDING`, `MISSING_BLOB`, and
+`HASH_COLLISION`; corrupt blob bytes are diagnosed as digest mismatch.
+
+The supported deployment is a trusted local POSIX root on a filesystem providing
+hard links, atomic publication, and `flock`. Root ancestors and namespace
+directories are opened with `O_DIRECTORY | O_NOFOLLOW`; all subsequent operations
+use pinned directory descriptors. Blob/binding/lock files use `O_NOFOLLOW` and
+must be regular files. Temporary creation is exclusive inside `private`.
+Malformed traversal, absolute, Unicode, NUL, and surrogate IDs are rejected by
+Phase 1 ID validation; raw IDs are never filesystem paths. Symlink root,
+namespace, blob, binding, and lock probes fail without touching outside files.
+No public method exposes internal writable paths.
+
+Pre-commit failures may leave invisible temporary files or orphan blobs; retry
+can reuse only byte-identical blobs. Intact committed state reconstructs after
+restart. Tests terminate processes on both sides of commit, not machines or
+power supplies. No arbitrary power-loss, hardware/controller durability, NFS,
+remote-store, or distributed-filesystem guarantee is made.
+
+### Validation and findings
+
+The reusable conformance class uses only the public API and a backend factory.
+Backend-specific corruption and failure injection remain in backend tests.
+Phase 3's namespaced collector avoids frozen test-name collisions. It removes
+its own helper directory from unqualified import search and preserves the
+original Phase 2 `conftest` module for that suite's runtime helper import; no
+Phase 2 assertions or helpers are replaced or skipped.
+
+Coverage includes ten injected filesystem failure boundaries: temporary creation,
+partial temporary write, after staging, binding preparation, before blob
+publication, after blob publication, before binding publication, after binding
+publication, lock acquisition, and permission denial. Every case verifies the
+appropriate absence/committed state and safe retry. Additional checks cover
+read I/O causes, programming-defect propagation, malformed/noncanonical metadata,
+wrong IDs/digests, missing blobs, nonregular files, immutable ownership, and
+memory preparation failure.
+
+Nine multiprocessing race cases exercise identical bindings, conflicting
+bindings, and different IDs sharing bytes (three runs each). Event-controlled
+reader visibility is checked immediately before and after binding publication.
+Two process-termination tests check restart/retry before and after commit.
+Independent handles are also tested. There are no sleep-based race assertions.
+
+Initial implementation knowledge and focused commands/results:
+
+| Gate | Result |
+|---|---|
+| `pytest tests/knowledge/artifacts -q -p no:cacheprovider` | 222 passed, 4 warnings |
+| `pytest tests/knowledge/domain -q -p no:cacheprovider` | 548 passed, 4 warnings |
+| `pytest tests/knowledge/identity -q -p no:cacheprovider` | 233 passed, 1 failed, 4 warnings |
+| `pytest tests/knowledge/domain tests/knowledge/identity tests/knowledge/artifacts -q -p no:cacheprovider` | 1003 passed, 1 failed, 4 warnings |
+| Established focused regression gate (the exact 29 paths recorded in the Phase 2 audit, with `-q -p no:cacheprovider`) | 770 passed, 2 skipped, 5 warnings |
+
+**Initial review finding (subsequently addressed by the maintenance below):**
+`tests/knowledge/identity/test_architecture.py::test_static_dependencies_and_no_global_state`
+scans every Python file in `simforge/knowledge/storage`, not just frozen Phase 2
+files. Its Phase 2 import allowlist excludes `hashlib`, filesystem modules, and
+Phase 3 registry imports required by the accepted Phase 3 design. This assertion
+failed when the authorized new files were first present. It is an additional failing
+gate, not one of the five historical broad failures. During that initial implementation pass, the frozen test was not modified,
+bypassed, deselected, or marked expected-failure. The requested 234-pass Phase 2
+gate could not then be claimed. The later read-only review identified obsolete
+test ownership scope, rather than a production dependency violation.
+
+Initial combined collection exposed helper/module-name collisions; these were
+fixed only within Phase 3 test provisioning and the combined suite was rerun.
+The implementation audit found no remaining production-contract issue, but the
+then-unresolved frozen gate prevented an implementation-ready recommendation.
+
+Deferred: all §23 functionality, Phase 4+, networking, scientific interpretation,
+identity resolution, claims/evidence persistence, bundle compilation/runtime,
+remote/SQL/object storage, streams, deletion, and garbage collection.
+
+Broad regression command:
+
+```bash
+pytest -m "not gmx and not rdkit" -q -p no:cacheprovider
+```
+
+Initial broad result: **6 failed, 3705 passed, 16 skipped, 4 deselected, 8 xfailed,
+1 xpassed, 68 warnings in 381.88s**. This is not a repository-zero-failures claim.
+The exact failures are:
+
+1. `ligand/test_integrate.py::TestPrepareCLI::test_prepare_with_ambiguous_h_ratio_blocks_without_rdkit`
+2. `ligand/test_integrate.py::TestHydrogenationCLIOption::test_hydrogenation_none_unknown_status_exits_nonzero`
+3. `ligand/test_integrate.py::TestHydrationStatus::test_status_unknown_for_plausible_ratio`
+4. `ligand/test_integrate.py::TestHydrationStatus::test_complex_with_h_status_is_unknown`
+5. `tests/test_membrane_water_v2_stability.py::test_one_scale_connection_is_reported_as_unresolved_topology`
+6. `tests/knowledge/identity/test_architecture.py::test_static_dependencies_and_no_global_state`
+
+The first five exactly match the authorized historical baseline and were not
+changed. The sixth was the frozen scan-scope incompatibility described
+above. No other broad failures occurred.
+
+Initial implementation review checks: `git diff --check` passed; every untracked file was checked
+with `git diff --no-index --check /dev/null <file>` with no whitespace diagnostics.
+The exact allowlist check passed. The working tree contains one modified tracked
+file (`docs/sski/PHASE_3_DESIGN.md`) and ten new allowlisted implementation/test
+files. Phase 1/2 and ADR-012 remain unchanged; no Phase 4+ implementation was
+added. The staged diff is empty and HEAD remains
+`3d53c6cccced3f33f955f52ec398b030c71c2ec5`. No commit was made.
+
+**Initial review state: PHASE 3 IMPLEMENTATION REQUIRES REVIEW.**
+
+
+### Authorized architecture-test compatibility maintenance
+
+The subsequent targeted read-only review concluded:
+**PHASE 3 BLOCKER IS TEST-SCOPE MAINTENANCE**. The initial sixth broad failure
+was not a Phase 3 production dependency violation. The Phase 2 test incorrectly
+applied Entity Registry-specific restrictions to every future module in the
+shared `storage/` package. ADR-011 does not freeze that directory-wide ownership
+assumption; accepted ADR-012 independently authorizes the artifact layer.
+
+The user subsequently authorized maintenance of exactly:
+
+- `tests/knowledge/identity/test_architecture.py`
+- `tests/knowledge/artifacts/test_architecture.py`
+- this existing implementation/audit section
+
+The Phase 2 static test now uses an explicit deterministic ownership mapping for
+`identity/{__init__,errors,records,registry}.py` and
+`storage/{__init__,memory_registry}.py`. Its dependency allowlist, forbidden-call
+checks, module-state assertions, and domain reverse-dependency checks are
+unchanged. No check was removed, skipped, marked xfail, or broadened to permit
+artifact dependencies in Phase 2. Domain independence, identity-to-storage
+separation, accepted memory-backend dependencies, no global Entity Registry,
+no persistence/network/runtime/application dependencies, and safe parent imports
+remain the same invariants.
+
+Phase 3 now independently checks:
+
+- Exact ownership accounting for all Python modules within the shared storage
+  package (including nested additions) and the Phase 2 identity package.
+- Phase 1 and Phase 2 reverse dependencies, resolving relative imports and
+  parent-package submodule imports according to Python module semantics.
+- Phase 3 forward dependencies restricted to public `ArtifactRef`/`EntityId`,
+  its own protocol/errors/helpers, and explicitly classified standard-library
+  facilities. Dynamic import/evaluation calls and future-layer dependencies are
+  rejected rather than hidden behind a directory exemption.
+- No eager module/class registry initialization or mutable registry globals,
+  using source declarations and runtime values. Immutable filesystem flag
+  constants are permitted. Python's automatically generated ABCMeta cache for
+  the Protocol is distinguished from application registry state.
+- Exact `__all__`, star-import exports, owned public definitions, public method
+  signatures, and the accepted error hierarchy. Imported implementation helpers
+  are not promoted to exported APIs.
+- Fresh isolated interpreters for all three artifact modules, Phase 1/2 entry
+  points, and parent packages. Import/audit guards reject forbidden layers,
+  filesystem writes/root creation, persistent locking, process starts, and
+  networking. Fresh module globals are checked for singleton state.
+- Negative controls for forbidden forward/reverse imports, relative-import
+  levels, eager/mutable state, writes, directory creation, locks, networking,
+  process imports, and Phase 2 imports from the artifact layer.
+
+The first targeted run found a test-inspector false positive on Python's
+`Protocol` ABC cache; correcting that classification preserved both static
+registry-state checks and negative controls. No production architecture violation
+was discovered. This is test compatibility maintenance, not an architectural
+redesign: Phase 1/2 scientific behavior, production code, public API, and
+implementation semantics remain unchanged, as does all Phase 3 production code.
+ADRs 011/012 and the accepted design sections above are unchanged.
+
+Targeted validation after that inspector correction:
+
+| Gate (`-q -p no:cacheprovider`) | Actual result |
+|---|---|
+| Phase 2 and Phase 3 architecture files together | 62 passed, 4 warnings |
+| Former failing `test_static_dependencies_and_no_global_state` alone | 1 passed, 4 warnings |
+
+Completed knowledge and focused validation:
+
+| Gate (`-q -p no:cacheprovider`) | Actual result |
+|---|---|
+| `tests/knowledge/identity` | 234 passed, 4 warnings |
+| `tests/knowledge/artifacts` | 275 passed, 4 warnings |
+| `tests/knowledge/domain` | 548 passed, 4 warnings |
+| Combined domain + identity + artifacts | 1057 passed, 4 warnings |
+| Same established 29-path focused regression gate | 770 passed, 2 skipped, 5 warnings |
+
+The combined total is exactly 548 + 234 + 275. All fresh-interpreter checks
+passed. Compared with the original 222-test artifact suite, 53 additional test
+cases now exercise the strengthened architecture boundary. AST comparison
+confirmed every original Phase 2 static-test assertion remains identical; only
+its owned-file traversal changed. The former sixth failure is eliminated in
+targeted, combined knowledge, and broad validation.
+
+
+Final broad validation used the unchanged command:
+
+```bash
+pytest -m "not gmx and not rdkit" -q -p no:cacheprovider
+```
+
+Actual result: **5 failed, 3759 passed, 16 skipped, 4 deselected, 8 xfailed,
+1 xpassed, 68 warnings in 414.66s**. The former architecture sixth failure is
+absent. The only failures are exactly the historical baseline:
+
+1. `ligand/test_integrate.py::TestPrepareCLI::test_prepare_with_ambiguous_h_ratio_blocks_without_rdkit`
+2. `ligand/test_integrate.py::TestHydrogenationCLIOption::test_hydrogenation_none_unknown_status_exits_nonzero`
+3. `ligand/test_integrate.py::TestHydrationStatus::test_status_unknown_for_plausible_ratio`
+4. `ligand/test_integrate.py::TestHydrationStatus::test_complex_with_h_status_is_unknown`
+5. `tests/test_membrane_water_v2_stability.py::test_one_scale_connection_is_reported_as_unresolved_topology`
+
+None of those five failures was changed or fixed. This is not a repository-wide
+zero-failure claim. No unresolved production architecture finding was discovered
+by this maintenance.
+
+Final maintenance scope verification compares SHA-256 hashes of all 828
+tracked/untracked files captured at task start. Exactly the three authorized
+files differ; all pre-existing Phase 3 production sources and other implementation
+files are byte-for-byte unchanged. Phase 1 production/tests and Phase 2 production
+are unchanged. Only the explicitly authorized Phase 2 architecture test changed.
+Accepted Phase 3 design sections 1–25 and ADRs 011/012 remain unchanged. No Phase
+4+ implementation was added.
+
+`git diff --check` and whitespace checks of every untracked file passed. The
+staged diff is empty. Branch remains `feat/sski-phase3-artifacts`; HEAD remains
+`3d53c6cccced3f33f955f52ec398b030c71c2ec5`. Nothing was staged or committed.
+Final status contains modifications to this design document and the Phase 2
+architecture test, plus the pre-existing untracked three artifact production
+modules and artifact test directory (including the maintained architecture test).
+
+**PHASE 3 TEST-SCOPE MAINTENANCE READY FOR IMPLEMENTATION REVIEW**
+
+### Final adversarial-review minor remediations
+
+The adversarial implementation review found **0 BLOCKER, 0 MAJOR, and 3 MINOR**
+findings. All three minor findings were addressed without changing registry
+semantics or the accepted architecture:
+
+1. Multiprocess registration now deterministically pauses one independent
+   process inside binding publication while it holds the root-scoped `flock`;
+   the competing independent process proves nonblocking lock contention before
+   it proceeds. The test covers exact replay, conflicting bindings, and shared
+   bytes under distinct IDs. Its negative control bypasses the second process's
+   lock, observes no contention, and captures the resulting binding-publication
+   failure in the first worker.
+2. The former `binding_preparation` injection was accurately renamed
+   `binding_temp_creation`: it raises on the second staging call, after Python
+   has already evaluated canonical serialization. A separate test injects an
+   exception from the actual `ArtifactRef.to_canonical_bytes()` call during
+   `register()`, verifies all public lookup/read/verify methods report absence,
+   and retries successfully. New registration tests also prove corrupt blobs
+   (`HASH_COLLISION`) and corrupt bindings (`CORRUPT_BINDING`) are preserved and
+   are never silently repaired.
+3. Backend modules now import protocol-owned public errors only through private
+   aliases. Namespace tests inspect actual module attributes and retain the
+   canonical exception identity for backend-raised binding conflict and
+   collision errors.
+
+Failure-injection boundaries and their production operations are:
+
+| Test boundary | Production boundary exercised |
+|---|---|
+| `temp_create` | `os.open(... O_EXCL ...)` fails before a staging file is created |
+| `temp_write` | staging writes a prefix, then raises an injected I/O error |
+| `after_staging` | first staged blob is complete, then failure occurs before binding staging |
+| `binding_temp_creation` | second `_stage` call fails before creating the staged binding; canonical serialization already ran |
+| `before_blob` | failure immediately before immutable blob hard-link publication |
+| `after_blob` | blob hard-link succeeds, then failure occurs before binding publication |
+| `before_binding` | failure immediately before binding hard-link publication / logical commit |
+| `after_binding` | binding hard-link succeeds; injected failure is post-commit and the committed state remains visible |
+| `coordination` | lock acquisition raises an injected I/O failure |
+| `permission` | filesystem open fails with permission denial |
+| canonical serialization failure | actual `ArtifactRef.to_canonical_bytes()` call raises before lock acquisition and binding publication |
+
+Negative-control result: the deterministic contention test fails its intended
+contention assertion when the second process bypasses `flock`; the parent also
+asserts both worker results and process exit codes. Corrupt-state tests assert
+the original corrupt bytes remain in place after the attempted registration,
+which would fail if registration silently repaired either state.
+
+Final validation after these remediations:
+
+| Gate | Actual result |
+|---|---|
+| Targeted concurrency, filesystem, and architecture tests | 114 passed |
+| `tests/knowledge/artifacts` | 274 passed, 4 warnings |
+| `tests/knowledge/identity` | 234 passed, 4 warnings |
+| `tests/knowledge/domain` | 548 passed, 4 warnings |
+| Combined domain + identity + artifacts | 1056 passed, 4 warnings |
+| Established focused regression | 770 passed, 2 skipped, 5 warnings |
+| Broad regression | 5 failed, 3758 passed, 16 skipped, 4 deselected, 8 xfailed, 1 xpassed, 68 warnings in 380.52s |
+
+The only broad failures remain the same five historical failures listed above.
+There are no additional failures. Phase 1 and Phase 2 production semantics remain
+unchanged; no architectural redesign or Phase 4+ implementation was introduced.

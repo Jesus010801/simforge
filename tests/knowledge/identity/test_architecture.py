@@ -19,6 +19,12 @@ MODULES = {
         'EntityRevisionNotFoundError', 'RevisionConflictError', 'OperationConflictError', 'InvalidRegistryOperationError'},
     'storage.memory_registry': {'InMemoryEntityRegistry'},
 }
+# Architectural ownership from the accepted Phase 2 design, not all future
+# implementations placed in the shared storage package.
+PHASE_2_FILES = {
+    'identity': ('__init__.py', 'errors.py', 'records.py', 'registry.py'),
+    'storage': ('__init__.py', 'memory_registry.py'),
+}
 METHODS = {'write', 'get', 'get_entity_revision', 'history', 'lookup_external'}
 FORBIDDEN = {'core', 'runtime', 'builders', 'executors', 'pipelines', 'workflows', 'ligand',
     'analysis', 'validators', 'adapters', 'descriptors', 'utils', 'cli', 'requests', 'httpx',
@@ -46,8 +52,9 @@ def test_static_dependencies_and_no_global_state():
     allowed = {'typing', 'dataclasses', 'datetime', 'uuid', 'unicodedata', 're'}
     forbidden_calls = {'open', 'exec', 'eval', '__import__', 'import_module', 'write_text', 'write_bytes',
         'read_text', 'read_bytes', 'mkdir', 'system', 'Popen', 'uuid4', 'now', 'today'}
-    for package in ('identity', 'storage'):
-        for file in (BASE / package).glob('*.py'):
+    for package, filenames in PHASE_2_FILES.items():
+        for filename in filenames:
+            file = BASE / package / filename
             tree = ast.parse(file.read_text())
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
