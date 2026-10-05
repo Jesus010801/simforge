@@ -15,16 +15,30 @@ from core.gromacs.models import (
 )
 
 
-def test_editconf_vectors_is_deterministic():
+def test_editconf_vectors_is_deterministic_and_never_centres_implicitly():
     req = BoxRequest(mode="vectors", vectors_nm=(12.44332, 12.4414, 19.2), center=True)
-    assert editconf_args(req) == ["editconf", "-f", "input.gro", "-o", "output.gro", "-bt", "triclinic",
-                                  "-box", "12.44332", "12.44140", "19.20000", "-c"]
-    assert editconf_args(req) == editconf_args(BoxRequest(**req.model_dump()))
+    t = (0.243338, -0.187872, -0.676504)
+    assert editconf_args(req, t) == ["editconf", "-f", "input.gro", "-o", "output.gro", "-bt", "triclinic",
+                                     "-box", "12.44332", "12.44140", "19.20000", "-noc",
+                                     "-translate", "0.243338", "-0.187872", "-0.676504"]
+    assert editconf_args(req, t) == editconf_args(BoxRequest(**req.model_dump()), t)
 
 
-def test_editconf_without_center_never_translates():
+def test_editconf_vector_mode_always_carries_noc_and_an_explicit_translation():
     args = editconf_args(BoxRequest(mode="vectors", vectors_nm=(3, 3, 3)))
     assert "-c" not in args and "-princ" not in args
+    assert args[-5:] == ["-noc", "-translate", "0.000000", "0.000000", "0.000000"]
+
+
+def test_recenter_policy_and_legacy_center():
+    assert BoxRequest(mode="vectors", vectors_nm=(3, 3, 3)).placement == "none"
+    assert BoxRequest(mode="vectors", vectors_nm=(3, 3, 3), center=True).placement == "geometric"
+    assert BoxRequest(mode="vectors", vectors_nm=(3, 3, 3), recenter="preserve_box_center").placement == \
+        "preserve_box_center"
+    with pytest.raises(ValidationError):
+        BoxRequest(mode="vectors", vectors_nm=(3, 3, 3), center=True, recenter="none")
+    with pytest.raises(ValidationError):
+        BoxRequest(mode="distance", distance_nm=1.0, recenter="preserve_box_center")
 
 
 def test_editconf_distance_mode_is_explicitly_centered():

@@ -23,10 +23,18 @@ class BoxRequest(BaseModel):
     """An explicit box request.  There is no default box.
 
     * ``mode="vectors"`` — set rectangular box lengths ``vectors_nm`` (x, y, z).
-      Coordinates are translated only if ``center=True`` (rigid translation that
-      puts the geometric centre at the box centre); otherwise they are untouched.
+      Placement inside the new box is the explicit ``recenter`` policy, computed by
+      SimForge and applied as ``-noc -translate t`` (GROMACS' implicit centring
+      under ``-box`` is never relied on):
+
+        none                 t = 0
+        geometric            t = L_new/2 - centroid (all three axes; GROMACS' centre convention)
+        preserve_box_center  t_a = (L_new_a - L_old_a)/2 on every axis whose length changes, 0 elsewhere
+
+      ``center`` is the legacy spelling: ``True`` == ``geometric``, ``False`` == ``none``.
     * ``mode="distance"`` — box of ``box_type`` with at least ``distance_nm``
-      between the solute and the box faces; GROMACS always centres in this mode.
+      between the solute and the box faces; GROMACS always centres in this mode
+      (``-c`` explicit; recenter must be ``geometric``).
 
     Rotation is never part of this primitive (no ``-princ``).
     ``membrane_policy`` guards periodic bilayers: by default only the membrane
@@ -37,10 +45,18 @@ class BoxRequest(BaseModel):
     distance_nm: Optional[float] = None
     box_type: Literal["rectangular", "cubic", "dodecahedron", "octahedron"] = "rectangular"
     center: bool = False
+    recenter: Optional[Literal["none", "geometric", "preserve_box_center"]] = None
     membrane_policy: Literal["normal_axis_only", "allow_lateral_change"] = "normal_axis_only"
+
+    @property
+    def placement(self) -> str:
+        """The effective recenter policy (explicit ``recenter``, else derived from ``center``)."""
+        return self.recenter or ("geometric" if self.center else "none")
 
     @model_validator(mode="after")
     def _consistent(self) -> "BoxRequest":
+        if self.recenter is not None and self.center and self.recenter != "geometric":
+            raise ValueError(f"center=True contradicts recenter={self.recenter!r}")
         if self.mode == "vectors":
             if self.vectors_nm is None or self.distance_nm is not None:
                 raise ValueError("mode='vectors' requires vectors_nm and no distance_nm")
@@ -53,6 +69,8 @@ class BoxRequest(BaseModel):
                 raise ValueError("mode='distance' requires distance_nm and no vectors_nm")
             if self.distance_nm <= 0:
                 raise ValueError("distance_nm must be positive")
+            if self.recenter not in (None, "geometric"):
+                raise ValueError("mode='distance' places the solute at the box centre (recenter='geometric')")
             if not self.center:
                 self.center = True          # GROMACS centres in distance mode; make it explicit
         return self
@@ -127,7 +145,9 @@ class SetBoxResult(OperationResult):
     atom_count: Optional[int] = None
     box_before_nm: Optional[list[float]] = None
     box_after_nm: Optional[list[float]] = None
-    translation_nm: Optional[list[float]] = None
+    translation_nm: Optional[list[float]] = None           # observed (output - input, mean)
+    requested_translation_nm: Optional[list[float]] = None # computed from the recenter policy
+    recenter: Optional[str] = None
     max_internal_deviation_nm: Optional[float] = None
     membrane_normal_axis: Optional[str] = None
 

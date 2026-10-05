@@ -151,15 +151,12 @@ def test_returning_to_an_earlier_state_is_a_loop(membrane, monkeypatch):
 
 
 def test_unsupported_operation_writes_nothing(tmp_path):
-    """The production registry: box mutation is still not executable (deferred to S5d)."""
-    from core.assembly.pipeline import AssembleOptions
-    from core.assembly.target import AssemblyTarget
-    root = tmp_path / "box"
-    _toy.build(root, ligand="integrated", water=0, master=True, membrane=False)
+    """The production registry: protein topology generation is still not executable."""
+    root = tmp_path / "pdb"
+    _toy.build(root, protein="pdb", ligand=None, membrane=False)
     before = user_files(root)
-    t = AssemblyTarget.model_validate({"box": {"mode": "fixed", "vectors_nm": [7.0, 7.0, 12.0]}})
-    r = execute(root, ExecuteOptions(assemble=AssembleOptions(target=t)))
-    assert r.stop_reason == StopReason.UNSUPPORTED_OPERATION and "NORMALIZE_BOX" in r.message
+    r = execute(root)
+    assert r.stop_reason == StopReason.UNSUPPORTED_OPERATION and "GENERATE_PROTEIN_TOPOLOGY" in r.message
     assert r.operations_executed == 0 and not r.workspace_written
     assert not (root / ".simforge").exists() and user_files(root) == before
 

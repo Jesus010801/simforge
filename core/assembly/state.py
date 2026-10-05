@@ -14,6 +14,7 @@ import numpy as np
 from analysis.campaign.structure.residue_classes import classify_resname
 from core.assembly.adapters.forcefield import atomtype_collisions
 from core.assembly.adapters.topology import MoleculeType
+from core.assembly.box import target_compliance as box_target_compliance
 from core.assembly.classify import generic_name, moleculetype_kind
 from core.assembly.models import (
     ArtifactStatus, Classification, Evidence, Facet, FacetStatus, LigandState, MolecularState,
@@ -37,6 +38,9 @@ class TargetOptions:
     solvent_required: bool = True
     box_vectors_nm: Optional[tuple[float, float, float]] = None
     box_tolerance_nm: float = 1e-3
+    box_mode: Optional[str] = None                   # explicit BoxTarget mode (None: legacy reasoning)
+    box_normal_length_nm: Optional[float] = None
+    box_normal_padding_nm: Optional[float] = None
     expected_forcefield: Optional[str] = None
     #: the target states ionic requirements (species / concentration): ions present
     #: with a neutral system are UNKNOWN until validated against that target
@@ -51,6 +55,9 @@ class TargetOptions:
                    solvent_required=target.solvent.mode == "explicit",
                    box_vectors_nm=target.box.vectors_nm if target.box.mode == "fixed" else None,
                    box_tolerance_nm=target.box.tolerance_nm,
+                   box_mode=target.box.mode,
+                   box_normal_length_nm=target.box.normal_length_nm,
+                   box_normal_padding_nm=target.box.normal_padding_nm,
                    expected_forcefield=target.forcefield,
                    ions_validation_required=target.ions.explicit)
 
@@ -434,12 +441,14 @@ def _box_facet(view, comp, target: TargetOptions, F) -> None:
         note = " (triclinic: diagonal checked)"
     else:
         note = ""
-    if target.box_vectors_nm is not None:
-        want = np.array(target.box_vectors_nm, float)
-        if np.abs(L - want).max() > target.box_tolerance_nm:
-            F["box_valid"] = _f("box_valid", I, f"box {L.round(3).tolist()} nm differs from the target box "
-                                f"{want.round(3).tolist()} nm{note}")
-            return
+    mode = target.box_mode or ("fixed" if target.box_vectors_nm is not None else None)
+    ok, why = box_target_compliance(view, L, mode, target.box_tolerance_nm, vectors=target.box_vectors_nm,
+                                    normal_length=target.box_normal_length_nm,
+                                    normal_padding=target.box_normal_padding_nm)
+    if ok is False:
+        # explicit target non-compliance (a reproducibility constraint), not generic invalidity
+        F["box_valid"] = _f("box_valid", I, f"target non-compliant — {why}{note}")
+        return
     if target.cutoff_nm is not None and L.min() < 2 * target.cutoff_nm:
         F["box_valid"] = _f("box_valid", I, f"smallest box vector {L.min():.3f} nm < 2 x cutoff "
                             f"({2 * target.cutoff_nm} nm){note}")

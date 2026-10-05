@@ -42,20 +42,19 @@ def test_dry_run_with_decide_is_zero_write_even_with_a_workspace(unsolvated):
     assert not (unsolvated / ".simforge/assembly/assembly_decisions.yaml").exists()
 
 
-def _box_project(tmp_path):
-    root = tmp_path / "box"
-    _toy.build(root, ligand="integrated", water=0, master=True, membrane=False)
-    (root / "target.yaml").write_text("box: {mode: fixed, vectors_nm: [7.0, 7.0, 12.0]}\n")
+def _pdb_project(tmp_path):
+    root = tmp_path / "pdb"
+    _toy.build(root, protein="pdb", ligand=None, membrane=False)
     return root
 
 
 def test_execute_stops_on_an_unsupported_operation_and_writes_nothing(tmp_path):
-    root = _box_project(tmp_path)
+    root = _pdb_project(tmp_path)
     before = tree_hash(root)
-    res = runner.invoke(cli, ["assemble", str(root), "--execute", "--target", str(root / "target.yaml")])
+    res = runner.invoke(cli, ["assemble", str(root), "--execute"])
     assert res.exit_code == 4, res.output
-    assert "unsupported_operation" in res.output and "NORMALIZE_BOX" in res.output
-    assert "active frontier" in res.output and "system.gro" in res.output
+    assert "unsupported_operation" in res.output and "GENERATE_PROTEIN_TOPOLOGY" in res.output
+    assert "active frontier" in res.output and "protein.pdb" in res.output
     assert tree_hash(root) == before and not (root / ".simforge").exists()
 
 
@@ -106,23 +105,22 @@ def test_execution_registry_binds_exactly_the_approved_scope():
         "SOLVATE", "VALIDATE_MEMBRANE_CORE_WATER", "CLEAN_MEMBRANE_CORE_WATER", "ADD_IONS",
         "VALIDATE_ION_STATE", "GROMPP_PREFLIGHT",                                         # S5b
         "NORMALIZE_LIGAND_PARAMETERIZATION", "RESOLVE_ATOMTYPE_NAMESPACE", "TRANSFER_LIGAND_POSE",
-        "REPLACE_LIGAND_COORDINATES", "ASSEMBLE_TOPOLOGY"}                                # S5c
-    # grouped conceptual operations share ONE binding (one transaction)
+        "REPLACE_LIGAND_COORDINATES", "ASSEMBLE_TOPOLOGY",                                # S5c
+        "NORMALIZE_BOX", "VALIDATE_BOX"}                                                  # S5d
     assert reg.get("NORMALIZE_LIGAND_PARAMETERIZATION") is reg.get("RESOLVE_ATOMTYPE_NAMESPACE")
     assert reg.get("TRANSFER_LIGAND_POSE") is reg.get("REPLACE_LIGAND_COORDINATES")
-    for name in ("GENERATE_PROTEIN_TOPOLOGY", "GENERATE_MEMBRANE_TOPOLOGY", "VALIDATE_TOPOLOGY", "NORMALIZE_BOX",
-                 "VALIDATE_BOX", "SYNCHRONIZE_TOPOLOGY"):
+    for name in ("GENERATE_PROTEIN_TOPOLOGY", "GENERATE_MEMBRANE_TOPOLOGY", "VALIDATE_TOPOLOGY",
+                 "SYNCHRONIZE_TOPOLOGY"):
         assert reg.get(name).kind == BindingKind.UNSUPPORTED, name
     assert reg.get("PARAMETERIZE_LIGAND").kind == BindingKind.EXTERNAL
 
 
-def test_execute_never_reaches_box_primitives(tmp_path):
-    """A project needing box mutation stops before loading any box primitive."""
-    root = _box_project(tmp_path)
+def test_unsupported_topology_generation_loads_no_primitive(tmp_path):
+    root = _pdb_project(tmp_path)
     code = ("import sys\n"
             "from typer.testing import CliRunner\n"
             "from cli import cli\n"
-            f"r = CliRunner().invoke(cli, ['assemble', {str(root)!r}, '--execute', '--target', {str(root / 'target.yaml')!r}])\n"
+            f"r = CliRunner().invoke(cli, ['assemble', {str(root)!r}, '--execute'])\n"
             "assert r.exit_code == 4, r.output\n"
             "bad = sorted(m for m in sys.modules if m.startswith(('core.gromacs.box', 'core.gromacs.solvate', "
             "'core.gromacs.ions', 'core.membrane_ops', 'core.ligand_ops')))\n"
@@ -130,9 +128,14 @@ def test_execute_never_reaches_box_primitives(tmp_path):
     out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True)
     assert out.returncode == 0, out.stderr[-2000:]
     assert "LOADED []" in out.stdout
-    for f in ("real_bindings.py", "ligand_bindings.py"):
-        src = (REPO / "core" / "assembly_execution" / f).read_text()
-        assert "core.gromacs.box" not in src and "set_box" not in src and "editconf" not in src
+
+
+def test_no_study_specific_box_default_anywhere():
+    for f in ("core/assembly/target.py", "core/assembly/box.py", "core/assembly/state.py",
+              "core/assembly_execution/box_bindings.py", "core/gromacs/box.py", "core/gromacs/models.py",
+              "core/gromacs/commands.py"):
+        src = (REPO / f).read_text()
+        assert "19.2" not in src and "0.627545" not in src, f
 
 
 def test_core_assembly_never_imports_execution_or_primitives():

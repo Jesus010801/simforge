@@ -28,22 +28,51 @@ class _Frozen(BaseModel):
 
 
 class BoxTarget(_Frozen):
-    #: preserve = keep the observed box (only physical validity is checked);
-    #: padding  = solute must keep ``padding_nm`` of room on the non-periodic axes;
-    #: fixed    = the box must equal ``vectors_nm`` (rectangular, nm)
-    mode: Literal["preserve", "padding", "fixed"] = "preserve"
+    """Desired box geometry — what the box must be, never how to build it.
+
+    mode:
+      preserve          (default) never mutate; NORMALIZE_BOX is not planned for a valid box
+      fixed             explicit ``vectors_nm`` (rectangular, nm)
+      normal_axis_only  membrane: only the observed membrane-normal length changes, to
+                        ``normal_length_nm`` or (solute extent + 2 x ``normal_padding_nm``)
+      padding           the solute keeps ``padding_nm`` of room (generic; for a membrane any
+                        lateral change needs ``allow_lateral_change``)
+    recenter: placement when the box IS mutated (none | geometric | preserve_box_center);
+      required then — never defaulted — and meaningless (rejected) under ``preserve``.
+      A reproducibility policy: under 3D PBC all placements are physically equivalent.
+    """
+    mode: Literal["preserve", "padding", "fixed", "normal_axis_only"] = "preserve"
     padding_nm: Optional[float] = None
     vectors_nm: Optional[tuple[float, float, float]] = None
+    normal_length_nm: Optional[float] = None
+    normal_padding_nm: Optional[float] = None
+    recenter: Optional[Literal["none", "geometric", "preserve_box_center"]] = None
+    allow_lateral_change: bool = False
     #: interaction cutoff for the minimum-image check; None = defer that check to grompp
     cutoff_nm: Optional[float] = None
     tolerance_nm: float = 1e-3
 
     @model_validator(mode="after")
     def _consistent(self):
-        if self.mode == "padding" and self.padding_nm is None:
-            raise ValueError("box.mode=padding requires box.padding_nm")
-        if self.mode == "fixed" and self.vectors_nm is None:
-            raise ValueError("box.mode=fixed requires box.vectors_nm")
+        given = {k for k in ("padding_nm", "vectors_nm", "normal_length_nm", "normal_padding_nm")
+                 if getattr(self, k) is not None}
+        need = {"preserve": set(), "fixed": {"vectors_nm"}, "padding": {"padding_nm"}}.get(self.mode)
+        if self.mode == "normal_axis_only":
+            if len(given & {"normal_length_nm", "normal_padding_nm"}) != 1 or given - {"normal_length_nm",
+                                                                                     "normal_padding_nm"}:
+                raise ValueError("box.mode=normal_axis_only requires exactly one of normal_length_nm / "
+                                 "normal_padding_nm (and nothing else)")
+        elif given != need:
+            raise ValueError(f"box.mode={self.mode} requires exactly {sorted(need) or 'no geometry fields'}; "
+                             f"got {sorted(given)}")
+        if self.mode == "preserve" and (self.recenter is not None or self.allow_lateral_change):
+            raise ValueError("box.mode=preserve never mutates the box: recenter / allow_lateral_change contradict it")
+        if self.vectors_nm is not None and any(v <= 0 for v in self.vectors_nm):
+            raise ValueError("box vectors must be positive")
+        for k in ("padding_nm", "normal_length_nm", "normal_padding_nm"):
+            v = getattr(self, k)
+            if v is not None and v <= 0:
+                raise ValueError(f"box.{k} must be positive")
         return self
 
 
@@ -139,6 +168,8 @@ class AssemblyTarget(_Frozen):
             return dict(self.membrane_water.request)
         if facet == "preflight" and self.preflight.expected_warnings is not None:
             return {"expected_warnings": list(self.preflight.expected_warnings)}
+        if facet == "box_valid" and self.box.mode != "preserve":
+            return {"box_target": self.box.model_dump(mode="json")}
         if facet == "ions" and self.ions.explicit:
             return {"target_ions": self.ions.model_dump(mode="json", exclude={"seed", "mdp"})}
         return {}

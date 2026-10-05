@@ -24,12 +24,14 @@ def _f(x: float) -> str:
     return format(float(x), ".5f")
 
 
-def editconf_args(req: BoxRequest) -> list[str]:
+def editconf_args(req: BoxRequest, translation_nm=(0.0, 0.0, 0.0)) -> list[str]:
+    """``-box`` makes ``gmx editconf`` centre the system implicitly unless ``-noc`` is given,
+    and ``-translate`` is silently ignored while centring.  Vector mode therefore ALWAYS
+    emits ``-noc -translate tx ty tz`` with the placement computed by SimForge."""
     args = ["editconf", "-f", IN_GRO, "-o", OUT_GRO, "-bt", _BT[req.box_type]]
     if req.mode == "vectors":
-        args += ["-box", *(_f(v) for v in req.vectors_nm)]
-        if req.center:
-            args.append("-c")
+        args += ["-box", *(_f(v) for v in req.vectors_nm), "-noc",
+                 "-translate", *(format(float(t), ".6f") for t in translation_nm)]
     else:
         args += ["-d", _f(req.distance_nm), "-c"]
     return args

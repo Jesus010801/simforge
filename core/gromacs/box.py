@@ -2,15 +2,18 @@
 
 Distinct concepts, kept distinct:
 
-* change box vectors   — always (that is the operation)
-* translate coordinates — only when ``center=True`` (vector mode) or in
-  distance mode (GROMACS centres); the translation is measured and reported
-* center system        — the translation that puts the geometric centre at the
-  box centre
-* rotate system        — never (``-princ`` is not supported)
+* change box vectors    — always (that is the operation)
+* translate coordinates — the explicit ``recenter`` policy (``BoxRequest.placement``),
+  computed here and applied with ``-noc -translate t``; GROMACS' implicit
+  centring under ``-box`` is never relied on (it would also silently ignore
+  ``-translate``).  Distance mode is the only centring mode (explicit ``-c``).
+* center system         — ``geometric``: the centroid goes to the new box centre
+* rotate system         — never (``-princ`` is not supported)
 
-Postcondition: relative molecular geometry is unchanged (output minus input
-is a single translation vector, to GRO precision).
+Postconditions: relative molecular geometry unchanged (output - input is one
+translation, to GRO precision), that translation equals the requested one,
+atom order/identity and velocities unchanged.  A box that already has the
+requested vectors and needs no translation is NOT_REQUIRED (no writes).
 """
 from __future__ import annotations
 
@@ -35,9 +38,8 @@ def set_box(input_gro: Path, output_gro: Path, request: BoxRequest, *, overwrite
             provenance_path: Optional[Path] = None) -> SetBoxResult:
     input_gro, output_gro = Path(input_gro), Path(output_gro)
     prov = Path(provenance_path) if provenance_path else default_provenance_path(output_gro)
-    args = editconf_args(request)
     res = SetBoxResult(status=OpStatus.PRECONDITION_FAILED, request=request.model_dump(mode="json"),
-                       invocations=[GmxInvocation(argv=[gmx, *args])],
+                       recenter=request.placement,
                        staged_files={IN_GRO: "input coordinates (copy)", OUT_GRO: "boxed coordinates"},
                        simforge_version=simforge_version())
     inputs = {"input_coordinates": input_gro}
@@ -54,6 +56,24 @@ def set_box(input_gro: Path, output_gro: Path, request: BoxRequest, *, overwrite
         return res
     res.atom_count = before.n_atoms
     res.box_before_nm = list(before.box or [])
+    L_old = C.box_lengths(before)
+    t = np.zeros(3)
+    if request.mode == "vectors":
+        if before.box and len(before.box) == 9 and any(abs(x) > 1e-6 for x in before.box[3:]):
+            res.preconditions.append(Violation(field="input_coordinates", message="triclinic input cell: vector "
+                                               "mode writes a rectangular box and would distort the lattice"))
+        L_new = np.array(request.vectors_nm, float)
+        if request.placement == "geometric":
+            t = L_new / 2 - before.coords.mean(axis=0)
+        elif request.placement == "preserve_box_center":
+            if L_old is None:
+                res.preconditions.append(Violation(field="recenter", message="preserve_box_center needs an input box"))
+            else:
+                changed = np.abs(L_new - L_old) > C.BOX_TOL_NM
+                t = np.where(changed, (L_new - L_old) / 2, 0.0)
+    res.requested_translation_nm = [round(float(x), 6) for x in t]
+    args = editconf_args(request, t)
+    res.invocations = [GmxInvocation(argv=[gmx, *args])]
     axis = C.membrane_normal_axis(before)
     if axis is not None:
         res.membrane_normal_axis = "xyz"[axis]
@@ -70,6 +90,13 @@ def set_box(input_gro: Path, output_gro: Path, request: BoxRequest, *, overwrite
                             field="request.vectors_nm", message=f"membrane lateral axis {'xyz'[a]} would change "
                             f"({None if L is None else round(float(L[a]), 5)} -> {request.vectors_nm[a]}); only the "
                             f"normal axis {'xyz'[axis]} may change under membrane_policy='normal_axis_only'"))
+    if request.mode == "vectors" and not res.preconditions and L_old is not None \
+            and np.all(np.abs(np.array(request.vectors_nm) - L_old) <= C.BOX_TOL_NM) \
+            and float(np.abs(t).max()) <= 5e-4:
+        res.status = OpStatus.NOT_REQUIRED          # already the requested box and placement: no writes
+        res.box_after_nm = res.box_before_nm
+        res.warnings.append("the input already has the requested box vectors; no translation is required")
+        return res
     if not execute:
         res.status = OpStatus.RENDERED if not res.preconditions else OpStatus.PRECONDITION_FAILED
         return res
@@ -110,22 +137,46 @@ def set_box(input_gro: Path, output_gro: Path, request: BoxRequest, *, overwrite
         if after.n_atoms == before.n_atoms:
             res.checks.append(Check(name="atom_identity_unchanged", passed=C.same_identity(before, after),
                                     detail="residue and atom names, in order"))
-            t, dev = C.rigid_translation(before, after)
-            res.translation_nm = [round(float(x), 4) for x in t]
+            observed, dev = C.rigid_translation(before, after)
+            res.translation_nm = [round(float(x), 4) for x in observed]
             res.max_internal_deviation_nm = round(dev, 5)
             res.checks.append(Check(name="relative_geometry_unchanged", passed=dev <= C.GRO_POSITION_TOL_NM,
                                     detail="output - input is one rigid translation (no rotation/deformation)",
                                     values={"max_deviation_nm": dev, "tolerance_nm": C.GRO_POSITION_TOL_NM}))
-            if not request.center:
-                res.checks.append(Check(name="no_translation_requested", passed=bool(np.abs(t).max() <= C.GRO_POSITION_TOL_NM),
-                                        detail="center=False: coordinates must not move",
-                                        values={"translation_nm": res.translation_nm}))
+            if request.mode == "vectors":
+                dt = np.abs(np.array(observed) - t)
+                res.checks.append(Check(name="translation_matches_request",
+                                        passed=bool(dt.max() <= C.GRO_POSITION_TOL_NM),
+                                        detail=f"recenter={request.placement}: observed uniform translation == "
+                                               "requested translation",
+                                        values={"requested_nm": res.requested_translation_nm,
+                                                "observed_nm": res.translation_nm}))
+                if request.placement == "none":
+                    res.checks.append(Check(name="no_translation_requested",
+                                            passed=bool(np.abs(observed).max() <= C.GRO_POSITION_TOL_NM),
+                                            detail="recenter=none: coordinates must not move",
+                                            values={"translation_nm": res.translation_nm}))
+            res.checks.append(Check(name="velocities_preserved", passed=_velocities(input_gro) == _velocities(out_path),
+                                    detail="velocity columns byte-identical (or absent in both)"))
+        if axis is not None and request.membrane_policy == "normal_axis_only" and L_old is not None:
+            L_after = C.box_lengths(after)
+            lateral = [a for a in range(3) if a != axis]
+            res.checks.append(Check(name="box_changed_only_on_permitted_axes",
+                                    passed=L_after is not None and all(abs(L_after[a] - L_old[a]) <= C.BOX_TOL_NM
+                                                                       for a in lateral),
+                                    detail=f"membrane lateral axes {['xyz'[a] for a in lateral]} unchanged"))
         res.checks.append(_box_check(request, before, after))
     if not all(c.passed for c in res.checks if c.severity == "blocking"):
         res.status = OpStatus.FAILED
         return res
 
     return commit(res, st, {OUT_GRO: ("output_coordinates", output_gro)}, prov)
+
+
+def _velocities(path: Path) -> list[str]:
+    lines = Path(path).read_text().splitlines()
+    n = int(lines[1].split()[0])
+    return [l[44:].rstrip() for l in lines[2:2 + n]]
 
 
 def _box_check(req: BoxRequest, before, after) -> Check:

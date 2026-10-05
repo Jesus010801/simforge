@@ -62,7 +62,7 @@ def test_fixed_target_box(tmp_path):
     _toy.build(root, ligand="integrated", water=20, master=True, membrane=False)
     assert facets(root, AssemblyTarget(box=BoxTarget(mode="fixed", vectors_nm=(6.0, 6.0, 12.0))))["box_valid"].status == S
     f = facets(root, AssemblyTarget(box=BoxTarget(mode="fixed", vectors_nm=(19.2, 19.2, 12.0))))
-    assert f["box_valid"].status == I and "differs from the target box" in f["box_valid"].detail
+    assert f["box_valid"].status == I and "target non-compliant" in f["box_valid"].detail
 
 
 def test_no_explicit_solvent_makes_solvent_predicates_not_applicable(tmp_path):

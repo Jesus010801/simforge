@@ -546,17 +546,19 @@ class GromppPreflightBinding(Binding):
 # registry
 # ═══════════════════════════════════════════════════════════════════════════════
 
-#: the exact executable scope (S5b tail + S5c ligand path) — everything else stays
-#: UNSUPPORTED / EXTERNAL (topology generation, box mutation, sync repair, ...)
+#: the exact executable scope (S5b tail + S5c ligand path + S5d box) — everything else
+#: stays UNSUPPORTED / EXTERNAL (topology generation, sync repair, ...)
 BOUND_OPERATIONS = ("SOLVATE", "VALIDATE_MEMBRANE_CORE_WATER", "CLEAN_MEMBRANE_CORE_WATER", "ADD_IONS",
                     "VALIDATE_ION_STATE", "GROMPP_PREFLIGHT",
                     "NORMALIZE_LIGAND_PARAMETERIZATION", "RESOLVE_ATOMTYPE_NAMESPACE", "TRANSFER_LIGAND_POSE",
-                    "REPLACE_LIGAND_COORDINATES", "ASSEMBLE_TOPOLOGY")
+                    "REPLACE_LIGAND_COORDINATES", "ASSEMBLE_TOPOLOGY",
+                    "NORMALIZE_BOX", "VALIDATE_BOX")
 
 
 def execution_registry() -> Registry:
     """The registry ``simforge assemble --execute`` uses (fresh per run: the
     classification cache never outlives one execution)."""
+    from core.assembly_execution.box_bindings import NormalizeBoxBinding, ValidateBoxBinding
     from core.assembly_execution.ligand_bindings import (
         AssembleTopologyBinding, PlaceLigandBinding, PrepareParameterizationBinding,
     )
@@ -564,4 +566,5 @@ def execution_registry() -> Registry:
     return default_registry().with_bindings(
         SolvateBinding(), ValidateMembraneCoreWaterBinding(cache), CleanMembraneCoreWaterBinding(cache),
         AddIonsBinding(), ValidateIonStateBinding(), GromppPreflightBinding(),
-        PrepareParameterizationBinding(), PlaceLigandBinding(), AssembleTopologyBinding())
+        PrepareParameterizationBinding(), PlaceLigandBinding(), AssembleTopologyBinding(),
+        NormalizeBoxBinding(), ValidateBoxBinding())
