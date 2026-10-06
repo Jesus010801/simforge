@@ -42,19 +42,21 @@ def test_dry_run_with_decide_is_zero_write_even_with_a_workspace(unsolvated):
     assert not (unsolvated / ".simforge/assembly/assembly_decisions.yaml").exists()
 
 
-def _pdb_project(tmp_path):
-    root = tmp_path / "pdb"
-    _toy.build(root, protein="pdb", ligand=None, membrane=False)
+def _unparameterized_membrane(tmp_path):
+    """Lipids without a topology: GENERATE_MEMBRANE_TOPOLOGY is planned and has no binding."""
+    root = tmp_path / "membrane"
+    _toy.build(root, protein="gro_itp", ligand=None, membrane=True)
+    (root / "topol_DPP.itp").unlink()
     return root
 
 
 def test_execute_stops_on_an_unsupported_operation_and_writes_nothing(tmp_path):
-    root = _pdb_project(tmp_path)
+    root = _unparameterized_membrane(tmp_path)
     before = tree_hash(root)
     res = runner.invoke(cli, ["assemble", str(root), "--execute"])
     assert res.exit_code == 4, res.output
-    assert "unsupported_operation" in res.output and "GENERATE_PROTEIN_TOPOLOGY" in res.output
-    assert "active frontier" in res.output and "protein.pdb" in res.output
+    assert "unsupported_operation" in res.output and "GENERATE_MEMBRANE_TOPOLOGY" in res.output
+    assert "active frontier" in res.output and "system.gro" in res.output
     assert tree_hash(root) == before and not (root / ".simforge").exists()
 
 
@@ -106,17 +108,17 @@ def test_execution_registry_binds_exactly_the_approved_scope():
         "VALIDATE_ION_STATE", "GROMPP_PREFLIGHT",                                         # S5b
         "NORMALIZE_LIGAND_PARAMETERIZATION", "RESOLVE_ATOMTYPE_NAMESPACE", "TRANSFER_LIGAND_POSE",
         "REPLACE_LIGAND_COORDINATES", "ASSEMBLE_TOPOLOGY",                                # S5c
-        "NORMALIZE_BOX", "VALIDATE_BOX"}                                                  # S5d
+        "NORMALIZE_BOX", "VALIDATE_BOX",                                                  # S5d
+        "GENERATE_PROTEIN_TOPOLOGY"}                                                      # S6a
     assert reg.get("NORMALIZE_LIGAND_PARAMETERIZATION") is reg.get("RESOLVE_ATOMTYPE_NAMESPACE")
     assert reg.get("TRANSFER_LIGAND_POSE") is reg.get("REPLACE_LIGAND_COORDINATES")
-    for name in ("GENERATE_PROTEIN_TOPOLOGY", "GENERATE_MEMBRANE_TOPOLOGY", "VALIDATE_TOPOLOGY",
-                 "SYNCHRONIZE_TOPOLOGY"):
+    for name in ("GENERATE_MEMBRANE_TOPOLOGY", "VALIDATE_TOPOLOGY", "SYNCHRONIZE_TOPOLOGY"):
         assert reg.get(name).kind == BindingKind.UNSUPPORTED, name
     assert reg.get("PARAMETERIZE_LIGAND").kind == BindingKind.EXTERNAL
 
 
 def test_unsupported_topology_generation_loads_no_primitive(tmp_path):
-    root = _pdb_project(tmp_path)
+    root = _unparameterized_membrane(tmp_path)
     code = ("import sys\n"
             "from typer.testing import CliRunner\n"
             "from cli import cli\n"

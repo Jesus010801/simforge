@@ -45,6 +45,11 @@ class StructureView:
     has_velocities: bool = False
     conect: list[tuple[int, int]] = field(default_factory=list)   # 0-based explicit bonds
     warnings: list[str] = field(default_factory=list)
+    # PDB evidence (read-only; never resolved here): alternate locations, occupancies,
+    # number of MODEL records (only the first model's atoms are in this view)
+    altloc: list[str] = field(default_factory=list)
+    occupancy: list[Optional[float]] = field(default_factory=list)
+    n_models: int = 1
     _residues: Optional[list[Residue]] = None
 
     @property
@@ -102,6 +107,9 @@ def read_pdb(path: Path) -> StructureView:
     title = ""
     box: Optional[list[float]] = None
     warnings: list[str] = []
+    altloc: list[str] = []
+    occupancy: list[Optional[float]] = []
+    n_models = 0
     in_first_model = True
     for line in Path(path).read_text(errors="replace").splitlines():
         rec = line[:6]
@@ -113,6 +121,8 @@ def read_pdb(path: Path) -> StructureView:
                        float(line[24:33]) * _ANG_TO_NM]
             except ValueError:
                 pass
+        elif rec.strip() == "MODEL":
+            n_models += 1
         elif rec.strip() == "ENDMDL":
             in_first_model = False
         elif rec in ("ATOM  ", "HETATM") and in_first_model:
@@ -133,6 +143,11 @@ def read_pdb(path: Path) -> StructureView:
             resnum.append(rn)
             elements.append(line[76:78].strip().capitalize() if len(line) >= 78 else "")
             xyz.append((x * _ANG_TO_NM, y * _ANG_TO_NM, z * _ANG_TO_NM))
+            altloc.append(line[16:17].strip())
+            try:
+                occupancy.append(float(line[54:60]))
+            except ValueError:
+                occupancy.append(None)
         elif rec == "CONECT":
             fields = [line[i:i + 5] for i in range(6, min(len(line), 31), 5)]
             try:
@@ -147,11 +162,17 @@ def read_pdb(path: Path) -> StructureView:
                     b = serial_to_idx[other]
                     if a != b:
                         conect.add((min(a, b), max(a, b)))
+    n_alt = sum(1 for a in altloc if a)
+    if n_alt:
+        warnings.append(f"{n_alt} atom record(s) carry alternate locations (altloc); unresolved here")
+    if n_models > 1:
+        warnings.append(f"{n_models} MODEL records; only the first model is represented")
     return StructureView(
         path=Path(path), format="pdb", title=title, resnum=resnum, resname=resname,
         atomname=atomname, chain=chain,
         coords=np.array(xyz, dtype=float).reshape(-1, 3), elements=elements,
         box=box, conect=sorted(conect), warnings=warnings,
+        altloc=altloc, occupancy=occupancy, n_models=max(n_models, 1),
     )
 
 

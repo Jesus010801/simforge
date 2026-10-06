@@ -224,6 +224,13 @@ class AssembleTopologyBinding(Binding):
 
     # ── integrate ───────────────────────────────────────────────────────
     def _integrate(self, ctx, res, topo, al, gro):
+        from analysis.campaign.structure.residue_classes import classify_resname
+        protein_gap = [u for u in al.uncovered if classify_resname(u.get("resname", "")) == "amino_acid"]
+        if protein_gap:
+            return Stop(StopReason.UNSUPPORTED_OPERATION, f"{self.operation}: the protein is defined by component "
+                        f"topologies that the existing master {res.record(res.frontier.topology).path} does not "
+                        f"include yet ({len(protein_gap)} uncovered protein residue span(s)); integrating protein "
+                        "components into an existing master is not implemented in this version")
         lr = _one_pending(ctx, self.operation)
         if isinstance(lr, Stop):
             return lr

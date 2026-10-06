@@ -151,12 +151,13 @@ def test_returning_to_an_earlier_state_is_a_loop(membrane, monkeypatch):
 
 
 def test_unsupported_operation_writes_nothing(tmp_path):
-    """The production registry: protein topology generation is still not executable."""
-    root = tmp_path / "pdb"
-    _toy.build(root, protein="pdb", ligand=None, membrane=False)
+    """The production registry: membrane topology generation is still not executable."""
+    root = tmp_path / "membrane"
+    _toy.build(root, protein="gro_itp", ligand=None, membrane=True)
+    (root / "topol_DPP.itp").unlink()                    # lipids without a topology
     before = user_files(root)
     r = execute(root)
-    assert r.stop_reason == StopReason.UNSUPPORTED_OPERATION and "GENERATE_PROTEIN_TOPOLOGY" in r.message
+    assert r.stop_reason == StopReason.UNSUPPORTED_OPERATION and "GENERATE_MEMBRANE_TOPOLOGY" in r.message
     assert r.operations_executed == 0 and not r.workspace_written
     assert not (root / ".simforge").exists() and user_files(root) == before
 

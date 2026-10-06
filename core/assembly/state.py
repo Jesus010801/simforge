@@ -81,6 +81,59 @@ def _mt_lookup(res: Resolution) -> dict[str, MoleculeType]:
     return out
 
 
+def _protein_facet(res: Resolution, view, al, idx: list[int], covered: np.ndarray, F) -> None:
+    """``protein_topology``: is every protein atom described by a moleculetype definition?
+
+    * covered by the frontier master                       -> SATISFIED
+    * the frontier master is partial (it describes other components, e.g. membrane / ligand):
+      protein atoms not in it count as defined when existing component definitions
+      (e.g. generated per-chain ITPs) tile them                -> SATISFIED (master_topology
+      stays ABSENT: integrating them is ASSEMBLE_TOPOLOGY's job)
+    * a master declares protein moleculetypes, yet the protein is not (fully) covered
+      -> INCONSISTENT: it claims the protein and is never regenerated over
+    * otherwise partial -> INCONSISTENT, none -> ABSENT"""
+    name = "protein_topology"
+    if not idx:
+        F[name] = _f(name, NA, "no protein")
+        return
+    total = len(idx)
+    cov = int(covered[idx].sum())
+    if cov == total:
+        F[name] = _f(name, S, f"all {total} protein atoms covered by moleculetype definitions",
+                     [_ev("topology_alignment", al.detail if al else "")])
+        return
+    claims = []
+    for tid, t in sorted(res.topologies.items()):
+        rec = res.record(tid)
+        if not t.is_master or rec.status.value in ("duplicate", "simulation_product"):
+            continue
+        prot = [n for n, _ in t.molecules if t.moleculetype(n) is not None
+                and moleculetype_kind(t.moleculetype(n)) == "protein"]
+        if prot:
+            claims.append(f"{rec.path} declares {prot[:4]}")
+    if claims:
+        F[name] = _f(name, I, f"{cov}/{total} protein atoms covered, but " + "; ".join(claims[:3])
+                     + " — a master claims the protein without reproducing it (never regenerated over)")
+        return
+    if al is not None and al.mode == "declared" and res.library:
+        from core.assembly.topology_alignment import align_inferred
+        inferred = align_inferred([mt for _, mt in res.library], view)
+        comp_cov = covered.copy()
+        for b in inferred.blocks:
+            mt = next((m for _, m in res.library if m.name == b.moleculetype), None)
+            if mt is not None and moleculetype_kind(mt) == "protein":
+                comp_cov[b.start:b.end] = True
+        if int(comp_cov[idx].sum()) == total:
+            F[name] = _f(name, S, f"all {total} protein atoms covered: by component definitions not yet in "
+                         f"the master ({sorted({b.moleculetype for b in inferred.blocks})[:6]})",
+                         [_ev("topology_alignment", inferred.detail)])
+            return
+    if cov == 0:
+        F[name] = _f(name, A, f"no moleculetype covers the protein ({total} atoms)")
+    else:
+        F[name] = _f(name, I, f"{cov}/{total} protein atoms covered")
+
+
 def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> MolecularState:
     target = target or TargetOptions()
     st = MolecularState(root=str(res.discovery.root), progress=Progress.EMPTY, frontier=res.frontier)
@@ -184,7 +237,7 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
         else:
             F[name] = _f(name, I, f"{cov}/{total} {label} atoms covered")
 
-    class_facet("protein_topology", "amino_acid", "protein")
+    _protein_facet(res, view, al, cls_atoms.get("amino_acid", []), covered, F)
     class_facet("membrane_topology", "lipid", "membrane")
 
     ligs = res.ligands

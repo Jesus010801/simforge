@@ -38,7 +38,7 @@ class OperationSpec:
 CATALOG: tuple[OperationSpec, ...] = (
     OperationSpec("GENERATE_PROTEIN_TOPOLOGY", "generate protein topology", OperationKind.CONSTRUCT,
                   (), ("protein_topology",), ("master_topology", "topology_validated", "preflight"),
-                  primitive="ligand.integrate.run_pdb2gmx"),
+                  primitive="core.gromacs.protein_topology.generate_protein_topology"),
     OperationSpec("GENERATE_MEMBRANE_TOPOLOGY", "generate membrane (lipid) topology", OperationKind.CONSTRUCT,
                   (), ("membrane_topology",), ("master_topology", "topology_validated", "preflight"),
                   primitive="core.lipid_itp_builder.build_lipid_itp_from_rtp"),

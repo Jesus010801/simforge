@@ -127,6 +127,36 @@ class LigandTarget(_Frozen):
     allow_order_mapping: bool = False
 
 
+class ProteinTopologyTarget(_Frozen):
+    """Every scientific choice ``pdb2gmx`` would otherwise make silently (S6a).
+
+    ``None`` means "not stated": the operation asks (a Decision) only when the structure makes
+    the choice arise — no histidine policy without histidines, no disulfide policy without a
+    plausible SG pair, no altloc policy without alternate locations.  Nothing has a default:
+    not the force field (never the first installed one, the GROMACS default or a historical
+    SimForge protocol), not the termini, not the protonation states.  The water model is never
+    chosen here (``-water none``); it belongs to ``solvent``.
+
+    Residue keys are ``"<chain>:<resnum><icode>"`` (``"_"`` for a blank chain id)."""
+    forcefield: Optional[str] = None
+    #: project-relative ``<name>.ff`` directory when the name alone is ambiguous
+    forcefield_dir: Optional[str] = None
+    hydrogens: Optional[Literal["preserve", "rebuild"]] = None
+    #: ``highest_occupancy`` (deterministic; a tie is a Decision) or one altloc letter
+    altloc: Optional[str] = None
+    termini: Optional[Literal["charged", "neutral", "explicit"]] = None
+    #: chain label -> (start terminus, end terminus) entry names of the force field (explicit)
+    terminus_choices: dict[str, tuple[str, str]] = Field(default_factory=dict)
+    histidines: Optional[Literal["from_input_names", "hbond_network", "explicit"]] = None
+    histidine_states: dict[str, str] = Field(default_factory=dict)
+    titratable: Optional[Literal["standard", "explicit"]] = None
+    titratable_states: dict[str, str] = Field(default_factory=dict)
+    disulfides: Optional[Literal["none", "geometric", "explicit"]] = None
+    disulfide_pairs: tuple[tuple[str, str], ...] = ()
+    #: write position-restraint ITPs (generic heavy-atom restraints from pdb2gmx)
+    posre: Optional[bool] = None
+
+
 class MembraneWaterTarget(_Frozen):
     #: required classifier request (e.g. a ``MembraneWaterRequest`` dump); None = any
     #: attested production classification of the exact frontier is accepted
@@ -144,12 +174,16 @@ class AssemblyTarget(_Frozen):
     solvent: SolventTarget = Field(default_factory=SolventTarget)
     ions: IonTarget = Field(default_factory=IonTarget)
     ligand: LigandTarget = Field(default_factory=LigandTarget)
+    protein_topology: ProteinTopologyTarget = Field(default_factory=ProteinTopologyTarget)
     membrane_water: MembraneWaterTarget = Field(default_factory=MembraneWaterTarget)
     preflight: PreflightTarget = Field(default_factory=PreflightTarget)
     forcefield: Optional[str] = None            # expectation only (checked, never applied)
 
     def canonical(self) -> str:
-        return json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        data = self.model_dump(mode="json")
+        if self.protein_topology == ProteinTopologyTarget():
+            del data["protein_topology"]                # S6a addition: hashes of earlier targets unchanged
+        return json.dumps(data, sort_keys=True, separators=(",", ":"))
 
     def target_hash(self) -> str:
         return hashlib.sha256(self.canonical().encode()).hexdigest()

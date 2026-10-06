@@ -151,6 +151,10 @@ def _parse_all(res: Resolution) -> None:
                 rec.summary["title"] = view.title
                 rec.summary["box"] = view.box
                 rec.summary["has_velocities"] = view.has_velocities
+                if fmt == "pdb":
+                    rec.summary["altloc_atoms"] = sum(1 for a in view.altloc if a)
+                    rec.summary["models"] = view.n_models
+                    rec.warnings.extend(w for w in view.warnings if "altloc" in w or "MODEL" in w)
             elif fmt in ("top", "itp"):
                 # generated topologies must resolve their includes on their own (no
                 # project-root fallback): they may never work only by location accident
@@ -386,6 +390,11 @@ def _select_frontier(res: Resolution) -> None:
             why = ["ligand coordinates less complete than the frontier (coordinate-only pose)"]
         elif s[2] < best_score[2]:
             why = ["not consistent with any master topology, unlike the frontier"]
+        if c not in lineage_superseded and res.options.lineage is not None:
+            chain = res.options.lineage.path_between(_sha(res, c), _sha(res, best))
+            if chain:                    # e.g. a source PDB and the coordinates generated from it
+                why.append(f"verified lineage ancestor of {res.record(best).path} via "
+                           + " -> ".join(f"{e.operation} [{e.source}: {e.origin}]" for e in chain))
         rec.status = ArtifactStatus.SUPERSEDED
         rec.status_reason = "; ".join(why)
         fr.superseded.append({"artifact": c, "path": rec.path, "reason": rec.status_reason})
@@ -479,6 +488,32 @@ def _select_topology(res: Resolution) -> None:
         usable = [(t, a) for t, a in aligned if a.status in ("partial", "count_mismatch")]
         if usable:
             tid, al = max(usable, key=lambda ta: (ta[1].covered_atoms, ta[0]))
+            groups: dict[tuple, list[str]] = {}
+            for t, _ in usable:
+                topo = res.topologies[t]
+                groups.setdefault((tuple(topo.molecules), tuple(
+                    equivalence_key(topo.moleculetype(n)) for n, _ in topo.molecules if topo.moleculetype(n))),
+                    []).append(t)
+            if len(groups) > 1:
+                # several partial masters describe different subsets / parameters: which one owns
+                # the system topology is not decidable from coverage size alone
+                produced = _lineage_topology(res, cid, [t for t, _ in usable])
+                ids = sorted(t for t, _ in usable)
+                did = "frontier_topology"
+                chosen = res.options.decisions.get(did)
+                if produced is not None:
+                    tid = produced
+                else:
+                    dec = Decision(id=did, question="Several partial master topologies describe different parts "
+                                   "of the frontier; which one is the system master?",
+                                   context="Each leaves different residues uncovered or declares different "
+                                           "molecules; coverage size alone does not establish ownership.",
+                                   options=[DecisionOption(key=t, label=res.record(t).path) for t in ids])
+                    if chosen in ids:
+                        dec.resolved_key, dec.resolved_by = chosen, "user"
+                        tid = chosen
+                    res.decisions.append(dec)
+                al = dict(usable)[tid]
             res.frontier.topology = tid
             res.frontier_alignment = al
             res.frontier.reasons.append(f"{res.record(tid).path}: master topology covers "

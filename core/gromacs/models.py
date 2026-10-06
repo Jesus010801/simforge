@@ -190,3 +190,95 @@ class AddIonsResult(OperationResult):
     mdp_source: Optional[str] = None                     # "simforge_default_ionization_protocol" | caller path
     coulombtype: Optional[str] = None
     grompp_warning_policy: Optional[GromppWarningPolicy] = None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Protein topology (S6a)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class ProteinTopologyRequest(BaseModel):
+    """A fully resolved, deterministic ``pdb2gmx`` request.  Every scientifically
+    meaningful choice is explicit; "not_applicable" is only accepted when the structure
+    proves the choice does not arise (verified by the primitive).
+
+    * ``forcefield``           ``-ff`` name; ``forcefield_dir`` = the ``<name>.ff`` directory used
+                               (a project directory is linked into the staging working directory,
+                               which pdb2gmx searches first)
+    * water                    always ``-water none`` (solvent belongs to the assembly target)
+    * ``hydrogens``            preserve (no ``-ignh``; input H must match the RTP) | rebuild (``-ignh``)
+    * ``altloc``               None (none present) | "highest_occupancy" | a location letter
+    * ``termini``              charged | neutral | explicit (``terminus_choices``: chain -> (start, end)
+                               menu entry names)
+    * ``histidines``           not_applicable | from_input_names | hbond_network | explicit
+                               (``histidine_states``: residue key -> RTP name)
+    * ``titratable``           not_applicable | standard (force-field default charged states) | explicit
+                               (``titratable_states``: residue key -> RTP name of the protonation
+                               menu; unlisted residues get the default)
+    * ``disulfides``           not_applicable | none | geometric (GROMACS specbond rule) | explicit
+                               (``disulfide_pairs``)
+    * ``posre``                write the per-chain position restraints pdb2gmx generates
+    * ``extra_includes``       includes appended to the protein master (e.g. the target's water /
+                               ion definitions), paths as seen from the output directory
+    """
+    forcefield: str
+    forcefield_dir: str
+    hydrogens: Literal["preserve", "rebuild"]
+    altloc: Optional[str] = None
+    termini: Literal["charged", "neutral", "explicit"]
+    terminus_choices: dict[str, tuple[str, str]] = Field(default_factory=dict)
+    histidines: Literal["not_applicable", "from_input_names", "hbond_network", "explicit"]
+    histidine_states: dict[str, str] = Field(default_factory=dict)
+    titratable: Literal["not_applicable", "standard", "explicit"]
+    titratable_states: dict[str, str] = Field(default_factory=dict)
+    disulfides: Literal["not_applicable", "none", "geometric", "explicit"]
+    disulfide_pairs: list[tuple[str, str]] = Field(default_factory=list)
+    posre: bool
+    extra_includes: list[str] = Field(default_factory=list)
+    #: Output/promotion role only — never a molecular-science choice: it must not change the
+    #: generated protein chemistry or any pdb2gmx decision (same command, same stdin, same checks).
+    #: True: the validated pdb2gmx master is promoted as the system master (no master exists yet).
+    #: False: an existing system master describes the other components; the pdb2gmx master is
+    #: validated in staging and kept as provenance (hash) only, while the per-chain ITPs,
+    #: restraints and coordinates are promoted.  (A later cleanup may move this to an explicit
+    #: output-role policy.)
+    system_master: bool = True
+
+
+class ProteinChainRecord(BaseModel):
+    chain: str
+    moleculetype: Optional[str] = None
+    residues: int
+    atoms_out: Optional[int] = None
+    itp: Optional[str] = None
+    posre: Optional[str] = None
+    start_terminus: Optional[str] = None
+    end_terminus: Optional[str] = None
+    charge_e: Optional[float] = None
+
+
+class ProteinTopologyResult(OperationResult):
+    operation: str = "generate_protein_topology"
+    forcefield: Optional[str] = None
+    forcefield_dir: Optional[str] = None
+    chains: list[ProteinChainRecord] = Field(default_factory=list)
+    molecules: list[list] = Field(default_factory=list)              # [[name, count], ...]
+    histidines: dict[str, str] = Field(default_factory=dict)         # residue key -> realised RTP state
+    #: residue key -> realised non-default protonation state (from the generated side-chain atoms)
+    titratable_renames: dict[str, str] = Field(default_factory=dict)
+    disulfides: list[list[str]] = Field(default_factory=list)        # SG-SG bonded residue pairs (topology)
+    disulfide_candidates: list[list] = Field(default_factory=list)   # geometric evidence
+    altloc_policy: Optional[str] = None
+    altloc_atoms_removed: int = 0
+    hydrogens_in: Optional[int] = None
+    hydrogens_out: Optional[int] = None
+    heavy_atoms: Optional[int] = None
+    remainder_atoms: int = 0
+    net_charge_e: Optional[float] = None
+    stdin: str = ""                                                  # the exact, precomputed dialogue
+    echo: list[str] = Field(default_factory=list)                    # GROMACS decision lines, verbatim
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)  # chain/residue level findings
+    #: input residue key (chain:number+insertion code) -> output residue number, for every
+    #: residue whose number is not carried over unchanged (chains with insertion codes)
+    residue_numbering: dict[str, int] = Field(default_factory=dict)
+    #: component mode: hash of the pdb2gmx master validated in staging and not promoted
+    pdb2gmx_master_sha256: Optional[str] = None

@@ -546,13 +546,14 @@ class GromppPreflightBinding(Binding):
 # registry
 # ═══════════════════════════════════════════════════════════════════════════════
 
-#: the exact executable scope (S5b tail + S5c ligand path + S5d box) — everything else
-#: stays UNSUPPORTED / EXTERNAL (topology generation, sync repair, ...)
+#: the exact executable scope (S5b tail + S5c ligand path + S5d box + S6a protein topology) —
+#: everything else stays UNSUPPORTED / EXTERNAL (membrane topology generation, sync repair, ...)
 BOUND_OPERATIONS = ("SOLVATE", "VALIDATE_MEMBRANE_CORE_WATER", "CLEAN_MEMBRANE_CORE_WATER", "ADD_IONS",
                     "VALIDATE_ION_STATE", "GROMPP_PREFLIGHT",
                     "NORMALIZE_LIGAND_PARAMETERIZATION", "RESOLVE_ATOMTYPE_NAMESPACE", "TRANSFER_LIGAND_POSE",
                     "REPLACE_LIGAND_COORDINATES", "ASSEMBLE_TOPOLOGY",
-                    "NORMALIZE_BOX", "VALIDATE_BOX")
+                    "NORMALIZE_BOX", "VALIDATE_BOX",
+                    "GENERATE_PROTEIN_TOPOLOGY")
 
 
 def execution_registry() -> Registry:
@@ -562,9 +563,10 @@ def execution_registry() -> Registry:
     from core.assembly_execution.ligand_bindings import (
         AssembleTopologyBinding, PlaceLigandBinding, PrepareParameterizationBinding,
     )
+    from core.assembly_execution.protein_bindings import GenerateProteinTopologyBinding
     cache = _ClassificationCache()
     return default_registry().with_bindings(
         SolvateBinding(), ValidateMembraneCoreWaterBinding(cache), CleanMembraneCoreWaterBinding(cache),
         AddIonsBinding(), ValidateIonStateBinding(), GromppPreflightBinding(),
         PrepareParameterizationBinding(), PlaceLigandBinding(), AssembleTopologyBinding(),
-        NormalizeBoxBinding(), ValidateBoxBinding())
+        NormalizeBoxBinding(), ValidateBoxBinding(), GenerateProteinTopologyBinding())
