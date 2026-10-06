@@ -29,8 +29,10 @@ from typing import Optional
 from core.assembly.adapters.structure import StructureView
 from core.assembly.adapters.topology import MoleculeType, ParsedTopology
 
-#: residue lookahead when a declared molecule does not match at the cursor
-_MAX_SKIP_RESIDUES = 64
+#: residue lookahead when a declared molecule does not match at the cursor (None: to the end).
+#: Unbounded so a partial master (e.g. membrane only) is recognised behind a protein of any
+#: size; skipped residues are still reported as uncovered, never silently absorbed.
+_MAX_SKIP_RESIDUES = None
 
 
 @dataclass
@@ -115,6 +117,8 @@ class _Matcher:
         if n == 0 or pos + n > self.n:
             return False
         rs, ns = self._sig(mt)
+        if self.res[pos] != rs[0] or self.names[pos] != ns[0]:          # cheap reject before slicing
+            return False
         return self.res[pos:pos + n] == rs and self.names[pos:pos + n] == ns
 
     def residue_span(self, pos: int) -> tuple[int, int]:
@@ -182,7 +186,7 @@ def align_declared(topo: ParsedTopology, view: StructureView) -> AlignmentResult
             skipped: list[tuple[int, int]] = []
             found = False
             if k == 0:
-                for _ in range(_MAX_SKIP_RESIDUES):
+                for _ in range(_MAX_SKIP_RESIDUES if _MAX_SKIP_RESIDUES is not None else m.n):
                     s_, e_ = m.residue_span(probe)
                     skipped.append((s_, e_))
                     probe = e_

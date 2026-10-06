@@ -282,3 +282,6 @@ class ProteinTopologyResult(OperationResult):
     residue_numbering: dict[str, int] = Field(default_factory=dict)
     #: component mode: hash of the pdb2gmx master validated in staging and not promoted
     pdb2gmx_master_sha256: Optional[str] = None
+    #: generic producer evidence binding each promoted component topology to the atom range it
+    #: describes in the promoted coordinates: [{moleculetype, topology (file name), start, end}]
+    component_blocks: list[dict[str, Any]] = Field(default_factory=list)

@@ -89,7 +89,7 @@ def test_ligand_preparation_and_placement(meug):
 def test_composed_master_topology(meug):
     w, r, _ = meug
     asm = _res(r)["ASSEMBLE_TOPOLOGY"]
-    assert asm["mode"] == "compose_master_from_resolved_components"
+    assert asm["mode"] == "compose_from_components"
     top_path = w / asm["outputs"][0]["path"]
     top = parse_topology(top_path, data_dir=gromacs_data_prefix())
     assert top.molecules == [(f"Protein_chain_{c}", 1) for c in "ABCDE"] + [("DPP", 1), ("MUG", 1)]
@@ -104,7 +104,7 @@ def test_composed_master_topology(meug):
     assert al.consistent and al.detail.startswith("59902/59902")
     assert round(top.moleculetype("MUG").total_charge, 6) == 0.0001
     assert round(net_charge(top, al.blocks), 4) == 25.0001
-    assert asm["ligand_charge_e"] == 0.0001 and asm["system_net_charge_e"] == 25.0001
+    assert asm["component_charges_e"]["MUG"] == 0.0001 and asm["system_net_charge_e"] == 25.0001
 
 
 def test_tail_reaches_a_valid_preflight(meug):

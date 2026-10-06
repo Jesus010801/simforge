@@ -4,9 +4,7 @@
         -> core.ligand_ops.prepare_ligand_parameterization   (one transaction)
     TRANSFER_LIGAND_POSE + REPLACE_LIGAND_COORDINATES
         -> core.ligand_ops.place_ligand                      (one transaction)
-    ASSEMBLE_TOPOLOGY
-        -> core.ligand_ops.integrate_into_existing_master    (coherent master missing only the ligand)
-         | core.ligand_ops.compose_master_from_resolved_components (no master; complete inferred alignment)
+    (ASSEMBLE_TOPOLOGY is component-agnostic since S6a2: core.assembly_execution.topology_bindings)
 
 Every input comes from the current observation: the S1 resolution (accepted
 parameterization, alignment blocks, force fields), its verified lineage
@@ -21,21 +19,18 @@ relationship scope.  "First ligand wins" is never applied.
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
-from typing import Optional, Union
+from typing import Union
 
-from core.assembly.classify import generic_name, moleculetype_kind
-from core.assembly.resolve import current_definitions
+from core.assembly.classify import generic_name
 from core.assembly.target import AssemblyTarget
 from core.assembly_execution.bindings import (
     Binding, BindingKind, BoundCall, ExecutionContext, Stale, Stop, parameter_decision,
 )
-from core.assembly_execution.models import OperationOutcome, StopReason
-from core.assembly_execution.real_bindings import _decide, _outcome, relocate_input_topology
+from core.assembly_execution.models import StopReason
+from core.assembly_execution.real_bindings import _decide, _outcome
 from core.assembly_execution.workspace import call_key
 from core.provenance import sha256_file
-from core.transaction.models import OpStatus
 
 MULTI_LIGAND = ("relationship-scoped operations are not supported yet: S5c executes exactly one ligand/cofactor "
                 "relationship at a time")
@@ -200,168 +195,7 @@ class PlaceLigandBinding(Binding):
 # ASSEMBLE_TOPOLOGY
 # ═══════════════════════════════════════════════════════════════════════════════
 
-class AssembleTopologyBinding(Binding):
-    """Branch from physical evidence only:
 
-    * integrate — the frontier master reproduces every coordinate atom except exactly one
-      uncovered residue, which is the single pending ligand;
-    * compose   — no coherent master, the inferred alignment covers every atom, the ligand
-      is the last block, one force-field context, one current definition per block and
-      the ligand's companion atomtypes proven by provenance;
-    * anything else stops (partial / ambiguous masters are never repaired by guessing)."""
-    operation, covers, kind = "ASSEMBLE_TOPOLOGY", ("ASSEMBLE_TOPOLOGY",), BindingKind.MUTATING
-    produces = ("integrate_ligand_topology",)
-
-    def prepare(self, ctx):
-        res = ctx.observation.resolution
-        topo, al = res.frontier_topology, res.frontier_alignment
-        gro = ctx.frontier_path("coordinates")
-        if gro is None or al is None:
-            return Stop(StopReason.BLOCKED, f"{self.operation}: no frontier coordinates / alignment")
-        if topo is not None:
-            return self._integrate(ctx, res, topo, al, gro)
-        return self._compose(ctx, res, al, gro)
-
-    # ── integrate ───────────────────────────────────────────────────────
-    def _integrate(self, ctx, res, topo, al, gro):
-        from analysis.campaign.structure.residue_classes import classify_resname
-        protein_gap = [u for u in al.uncovered if classify_resname(u.get("resname", "")) == "amino_acid"]
-        if protein_gap:
-            return Stop(StopReason.UNSUPPORTED_OPERATION, f"{self.operation}: the protein is defined by component "
-                        f"topologies that the existing master {res.record(res.frontier.topology).path} does not "
-                        f"include yet ({len(protein_gap)} uncovered protein residue span(s)); integrating protein "
-                        "components into an existing master is not implemented in this version")
-        lr = _one_pending(ctx, self.operation)
-        if isinstance(lr, Stop):
-            return lr
-        if al.mode != "declared" or al.count_discrepancies or len(al.uncovered) != 1 or not lr.accepted_artifact:
-            return Stop(StopReason.PRECONDITION_FAILED, f"{self.operation}: the frontier master topology is not "
-                        f"'coherent except the ligand' ({al.status}: {al.detail}; uncovered "
-                        f"{[(u['resname'], u['n_atoms']) for u in al.uncovered][:3]}) — not repaired automatically")
-        lig = _abspath(res, lr.accepted_artifact)
-        comp = res.companions.get(lr.accepted_artifact)
-        if comp is None:
-            return Stop(StopReason.BLOCKED, f"{self.operation}: the companion atomtypes of {lig.name} are not "
-                        "proven by provenance")
-        master = _abspath(res, res.frontier.topology)
-        inputs = {"coordinates": gro, "master_topology": master, "ligand_itp": lig,
-                  "ligand_atomtypes": _abspath(res, comp)}
-        request = {"branch": "integrate_into_existing_master"}
-        key = call_key(self.operation, request, {r: sha256_file(p) or "" for r, p in inputs.items()})
-        return BoundCall(operation=self.operation, request=request, inputs=inputs, key=key,
-                         outputs={"topology": ctx.workspace.artifact_path("assemble-topology", key, ".top")},
-                         data={"branch": "integrate"})
-
-    # ── compose ─────────────────────────────────────────────────────────
-    def _compose(self, ctx, res, al, gro):
-        from core.assembly.topology_alignment import equivalence_key
-        if len(res.ligands) > 1:
-            return Stop(StopReason.UNSUPPORTED_OPERATION, f"{self.operation}: {len(res.ligands)} small molecules; "
-                        f"{MULTI_LIGAND}")
-        if len(res.ligands) != 1:
-            return Stop(StopReason.BLOCKED, f"{self.operation}: no ligand to integrate")
-        if al.mode != "inferred" or not al.consistent or al.uncovered or al.count_discrepancies:
-            return Stop(StopReason.PRECONDITION_FAILED, f"{self.operation}: composition needs a complete inferred "
-                        f"alignment ({al.mode} {al.status}: {al.detail})")
-        names_here = {b.moleculetype for b in al.blocks}
-        ignored: list[str] = []
-        for tid in sorted(res.topologies):
-            t_ = res.topologies[tid]
-            rec = res.record(tid)
-            if not t_.is_master or rec.status.value == "duplicate":
-                continue
-            if t_.missing_includes or any(t_.moleculetype(n) is None for n, _ in t_.molecules):
-                # unresolvable: cannot be shown to describe this system — not selected, but reported
-                ignored.append(f"{rec.path} ({rec.status.value}: {rec.status_reason}; missing includes "
-                               f"{t_.missing_includes})")
-                continue
-            names = {n for n, _ in t_.molecules}
-            if names and names <= names_here:   # claims to describe THIS system, yet does not reproduce it
-                return Stop(StopReason.PRECONDITION_FAILED, f"{self.operation}: master topology {rec.path} "
-                            f"describes these molecules but does not reproduce the coordinates "
-                            f"({rec.status_reason}) — conflicting master, not repaired automatically")
-        lr = res.ligands[0]
-        lig_name = lr.covering_moleculetype
-        if not al.blocks or al.blocks[-1].moleculetype != lig_name:
-            return Stop(StopReason.PRECONDITION_FAILED, f"{self.operation}: the ligand {lig_name} is not the last "
-                        f"coordinate block {[b.moleculetype for b in al.blocks]}; composition would reorder atoms")
-        ff = _forcefield_dir(res)
-        if isinstance(ff, str):
-            return _decide(self.operation, parameter_decision("forcefield", ff))
-        includes, molecules = [], []
-        for b in al.blocks[:-1]:
-            defs = {equivalence_key(mt) for _, mt in res.library if mt.name == b.moleculetype}
-            current = current_definitions(res, b.moleculetype)
-            if len(defs) > 1 and len(current) != 1:
-                return _decide(self.operation, parameter_decision(
-                    "topology", f"several non-equivalent definitions of {b.moleculetype}: which one?"))
-            if not b.source:
-                return Stop(StopReason.BLOCKED, f"{self.operation}: {b.moleculetype} has no defining file")
-            src = Path(b.source).resolve()
-            if src not in includes:
-                includes.append(src)
-            molecules.append((b.moleculetype, b.matched_count))
-        defs = current_definitions(res, lig_name)
-        if len(defs) != 1:
-            return _decide(self.operation, parameter_decision(
-                "ligand", f"{len(defs)} current definitions of {lig_name}: which parameterization?"))
-        lig_aid = defs[0]
-        comp = res.companions.get(lig_aid)
-        if comp is None:
-            return Stop(StopReason.BLOCKED, f"{self.operation}: the companion atomtypes of "
-                        f"{res.record(lig_aid).path} are not proven by provenance (run its preparation)")
-        t = _target(ctx)
-        extra: list[Path] = []
-        decisions = []
-        if t.solvent.mode == "explicit":
-            for field, value, what in (("solvent.water_include", t.solvent.water_include, "water model"),
-                                       ("ions.include", t.ions.include, "ion definitions")):
-                if not value:
-                    decisions.append(parameter_decision(field, f"which {what} include does the composed master "
-                                                        "topology need (path relative to the project root)?"))
-                elif not (ctx.root / value).is_file():
-                    decisions.append(parameter_decision(field, f"{value!r} does not exist"))
-                else:
-                    extra.append((ctx.root / value).resolve())
-        if decisions:
-            return _decide(self.operation, *decisions)
-        art = ctx.workspace.artifacts.resolve()
-
-        def rel(p: Path) -> str:
-            return Path(os.path.relpath(Path(p).resolve(), art)).as_posix()
-
-        compose = {"forcefield_include": rel(Path(ff) / "forcefield.itp"),
-                   "moleculetype_includes": [rel(p) for p in includes], "molecules": molecules,
-                   "solvent_ion_includes": [rel(p) for p in extra]}
-        inputs = {"coordinates": gro, "ligand_itp": _abspath(res, lig_aid), "ligand_atomtypes": _abspath(res, comp),
-                  **{f"include_{k}": p for k, p in enumerate(includes + extra)}}
-        request = {"branch": "compose_master_from_resolved_components", "compose": compose}
-        key = call_key(self.operation, request, {r: sha256_file(p) or "" for r, p in inputs.items()})
-        return BoundCall(operation=self.operation, request=request, inputs=inputs, key=key,
-                         outputs={"topology": ctx.workspace.artifact_path("assemble-topology", key, ".top")},
-                         data={"branch": "compose", "compose": compose,
-                               "evidence": {"frontier_master": None, "alignment": f"{al.mode} {al.status}",
-                                            "blocks": [(b.moleculetype, b.matched_count) for b in al.blocks],
-                                            "ligand_last": True, "forcefield": rel(ff),
-                                            "companion": res.record(comp).path,
-                                            "unresolvable_masters_ignored": ignored}})
-
-    def run(self, call, ctx):
-        from core.ligand_ops.topology import compose_master_from_resolved_components, integrate_into_existing_master
-        if call.data["branch"] == "integrate":
-            master = relocate_input_topology(ctx, call.inputs["master_topology"])
-            if isinstance(master, OperationOutcome):
-                return master
-            res = integrate_into_existing_master(call.inputs["coordinates"], master, call.inputs["ligand_itp"],
-                                                 call.inputs["ligand_atomtypes"], call.outputs["topology"], reuse=True)
-        else:
-            from core.ligand_ops.models import ComposeMasterRequest
-            res = compose_master_from_resolved_components(
-                call.inputs["coordinates"], ComposeMasterRequest(**call.data["compose"]), call.inputs["ligand_itp"],
-                call.inputs["ligand_atomtypes"], call.outputs["topology"], reuse=True)
-        out = _outcome(ctx, res)
-        ignored = (call.data.get("evidence") or {}).get("unresolvable_masters_ignored") or []
-        out.message = (f"{res.mode}: {res.moleculetype} (ligand {res.ligand_charge_e} e, system "
-                       f"{res.system_net_charge_e} e); "
-                       + "".join(f"ignored unresolvable master {m}; " for m in ignored) + out.message).strip("; ")
-        return out
+# ASSEMBLE_TOPOLOGY is component-agnostic since S6a2 (core.assembly_execution.topology_bindings);
+# re-exported here for existing imports.
+from core.assembly_execution.topology_bindings import AssembleTopologyBinding  # noqa: E402,F401

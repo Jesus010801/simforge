@@ -560,9 +560,8 @@ def execution_registry() -> Registry:
     """The registry ``simforge assemble --execute`` uses (fresh per run: the
     classification cache never outlives one execution)."""
     from core.assembly_execution.box_bindings import NormalizeBoxBinding, ValidateBoxBinding
-    from core.assembly_execution.ligand_bindings import (
-        AssembleTopologyBinding, PlaceLigandBinding, PrepareParameterizationBinding,
-    )
+    from core.assembly_execution.ligand_bindings import PlaceLigandBinding, PrepareParameterizationBinding
+    from core.assembly_execution.topology_bindings import AssembleTopologyBinding
     from core.assembly_execution.protein_bindings import GenerateProteinTopologyBinding
     cache = _ClassificationCache()
     return default_registry().with_bindings(

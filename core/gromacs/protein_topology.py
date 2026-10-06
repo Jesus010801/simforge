@@ -704,6 +704,9 @@ def _postconditions(res, plan: ProteinPlan, req, stage: Path, names, out_dir: Pa
     Ck(Check(name="one_moleculetype_per_chain", passed=len(top.molecules) == len(plan.chains)
              and all(c == 1 for _, c in top.molecules), values={"molecules": res.molecules,
                                                                   "chains": [c.label for c in plan.chains]}))
+    if al.consistent:
+        res.component_blocks = [{"moleculetype": blk.moleculetype, "topology": names[f"chain_topology:{ch.label}"],
+                                 "start": blk.start, "end": blk.end} for ch, blk in zip(plan.chains, al.blocks)]
     for rec, (name, _), blk in zip(res.chains, top.molecules, al.blocks):
         rec.moleculetype, rec.atoms_out = name, blk.end - blk.start
         mt = top.moleculetype(name)

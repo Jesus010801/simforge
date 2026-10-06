@@ -533,6 +533,12 @@ def _select_topology(res: Resolution) -> None:
             rec.status = ArtifactStatus.SUPERSEDED
             rec.status_reason = ("master topology does not reproduce the frontier coordinates"
                                  + (f" ({al.status}: {al.detail})" if al else " (atom count differs)"))
+            if res.frontier.topology is not None and res.options.lineage is not None:
+                chain = res.options.lineage.path_between(_sha(res, tid), _sha(res, res.frontier.topology))
+                if chain:                # e.g. a partial master and the complete master assembled from it
+                    rec.status_reason += (f"; verified lineage ancestor of {res.record(res.frontier.topology).path}"
+                                          " via " + " -> ".join(f"{e.operation} [{e.source}: {e.origin}]"
+                                                               for e in chain))
             res.frontier.superseded.append({"artifact": tid, "path": rec.path, "reason": rec.status_reason})
 
 
@@ -763,6 +769,34 @@ def _ligand_decision(res: Resolution, lr: LigandResolution, did: str, cands: lis
 # entry point
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _component_decisions(res: Resolution) -> None:
+    """Several non-equivalent first-class definitions fit the same coordinate block of a frontier
+    the master does not fully describe: a Decision (keys = artifact ids, fingerprint-bound) —
+    never the first candidate."""
+    al, view = res.frontier_alignment, res.frontier_view
+    if view is None or (al is not None and al.consistent):
+        return
+    from core.assembly.component_assembly import (
+        ambiguity_id, component_candidates, tile_components, verified_component_pins,
+    )
+    master = res.frontier_topology
+    tiling = tile_components(view, master, component_candidates(res, master),
+                             verified_component_pins(res, res.frontier.coordinates))
+    for amb in tiling.ambiguous:
+        did = ambiguity_id(amb["aids"])
+        if res.decision(did) is not None:
+            continue
+        options = [DecisionOption(key=aid, label=f"{name} ({res.record(aid).path if aid in res.topologies else aid})")
+                   for (name, _), aid in zip(amb["candidates"], amb["aids"])]
+        dec = Decision(id=did, question=f"Several non-equivalent topology components describe the coordinate "
+                       f"block at atom {amb['atom']} ({amb['resname']}); which one is it?",
+                       context="Each matches the coordinates exactly; their parameters differ.", options=options)
+        chosen = res.options.decisions.get(did)
+        if chosen in [o.key for o in options]:
+            dec.resolved_key, dec.resolved_by = chosen, "user"
+        res.decisions.append(dec)
+
+
 def _finalize_statuses(res: Resolution) -> None:
     """Give every still-unassigned artifact an explicit status with a reason."""
     used: set[str] = {lr.accepted_artifact for lr in res.ligands if lr.accepted_artifact}
@@ -817,5 +851,6 @@ def resolve(discovery: Discovery, options: Optional[ResolverOptions] = None) -> 
     _simulation_evidence(res)
     _companions(res)
     _resolve_ligands(res)
+    _component_decisions(res)
     _finalize_statuses(res)
     return res

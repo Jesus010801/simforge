@@ -228,10 +228,7 @@ LIG  3
 
 [ atoms ]
      1   opls_135    1   LIG   C1     1    0.0000  12.0110
-     2   opls_236    1   LIG   O1     1    0.0000  15.9994
-
-[ bonds ]
-1 2 1
+     2   opls_236    1   LIG   O1     2    0.0000  15.9994
 """
 
 
@@ -289,9 +286,8 @@ def test_partial_master_keeps_its_role_and_protein_is_generated_beside_it(tmp_pa
     assert planned[0] == "ASSEMBLE_TOPOLOGY" and "GENERATE_PROTEIN_TOPOLOGY" not in planned
     masters = [a for a, tp in o.resolution.topologies.items() if tp.is_master]
     assert [o.resolution.record(a).path for a in masters] == ["topol.top"]          # nothing competes
-    nxt = run(root, t)                  # integration into an existing master: explicit, typed stop
-    assert ops(nxt) == [] and nxt.stop_reason == StopReason.UNSUPPORTED_OPERATION
-    assert "ASSEMBLE_TOPOLOGY" in nxt.message and "not implemented" in nxt.message
+    nxt = run(root, t, max_operations=1)       # S6a2: the next fixed-point step integrates the components
+    assert ops(nxt) == ["ASSEMBLE_TOPOLOGY"] and nxt.iterations[0].outcome.result["mode"] == "extend_existing_master"
     assert (root / "topol.top").read_bytes() == master_before
 
 

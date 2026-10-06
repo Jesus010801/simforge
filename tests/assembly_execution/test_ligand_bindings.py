@@ -70,7 +70,7 @@ def test_grouped_operations_run_once_and_compose_converges(pose):
     tr = res["TRANSFER_LIGAND_POSE"]["transfer"]
     assert tr["decision"] == "rigid_transfer" and tr["direct_pose_rmsd_nm"] > 1.0 and tr["correspondence_fit_rmsd_nm"] < 0.01
     asm = res["ASSEMBLE_TOPOLOGY"]
-    assert asm["mode"] == "compose_master_from_resolved_components" and asm["ligand_charge_e"] == 0.0001
+    assert asm["mode"] == "compose_from_components" and asm["component_charges_e"]["TOL"] == 0.0001
     top = parse_topology(pose / ".simforge/assembly/artifacts" / Path(asm["outputs"][0]["path"]).name,
                          data_dir=gromacs_data_prefix())
     assert top.molecules[:3] == [("Protein_chain_A", 1), ("DPP", 1), ("TOL", 1)]          # DPP 1 = one molecule
@@ -113,7 +113,7 @@ def test_integrate_into_a_coherent_partial_master(tmp_path):
     r = run(root)
     assert r.stop_reason == StopReason.CONVERGED, (r.message, r.failure)
     asm = results(r)["ASSEMBLE_TOPOLOGY"]
-    assert asm["mode"] == "integrate_into_existing_master"
+    assert asm["mode"] == "extend_existing_master"
     art = root / ".simforge/assembly/artifacts"
     assert list(art.glob(".input-*.top"))                                      # relocated, verified master
     top = parse_topology(art / Path(asm["outputs"][0]["path"]).name, data_dir=gromacs_data_prefix())

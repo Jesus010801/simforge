@@ -11,6 +11,7 @@ from typing import Optional
 
 import numpy as np
 
+from analysis.campaign.models import ComponentType
 from analysis.campaign.structure.residue_classes import classify_resname
 from core.assembly.adapters.forcefield import atomtype_collisions
 from core.assembly.adapters.topology import MoleculeType
@@ -81,25 +82,26 @@ def _mt_lookup(res: Resolution) -> dict[str, MoleculeType]:
     return out
 
 
-def _protein_facet(res: Resolution, view, al, idx: list[int], covered: np.ndarray, F) -> None:
-    """``protein_topology``: is every protein atom described by a moleculetype definition?
+def _component_facet(res: Resolution, view, al, idx: list[int], covered: np.ndarray, F, name: str, kind,
+                     label: str) -> None:
+    """``<component>_topology``: is every atom of this component class described by a moleculetype?
+
+    Component-agnostic (protein, membrane):
 
     * covered by the frontier master                       -> SATISFIED
-    * the frontier master is partial (it describes other components, e.g. membrane / ligand):
-      protein atoms not in it count as defined when existing component definitions
-      (e.g. generated per-chain ITPs) tile them                -> SATISFIED (master_topology
-      stays ABSENT: integrating them is ASSEMBLE_TOPOLOGY's job)
-    * a master declares protein moleculetypes, yet the protein is not (fully) covered
-      -> INCONSISTENT: it claims the protein and is never regenerated over
+    * the frontier master is partial (it describes other components): atoms not in it count
+      as defined when existing first-class component definitions tile them -> SATISFIED
+      (master_topology stays ABSENT: integrating them is ASSEMBLE_TOPOLOGY's job)
+    * a master declares moleculetypes of this kind, yet the component is not (fully)
+      covered -> INCONSISTENT: it claims the component; never regenerated over
     * otherwise partial -> INCONSISTENT, none -> ABSENT"""
-    name = "protein_topology"
     if not idx:
-        F[name] = _f(name, NA, "no protein")
+        F[name] = _f(name, NA, f"no {label}")
         return
     total = len(idx)
     cov = int(covered[idx].sum())
     if cov == total:
-        F[name] = _f(name, S, f"all {total} protein atoms covered by moleculetype definitions",
+        F[name] = _f(name, S, f"all {total} {label} atoms covered by moleculetype definitions",
                      [_ev("topology_alignment", al.detail if al else "")])
         return
     claims = []
@@ -107,13 +109,13 @@ def _protein_facet(res: Resolution, view, al, idx: list[int], covered: np.ndarra
         rec = res.record(tid)
         if not t.is_master or rec.status.value in ("duplicate", "simulation_product"):
             continue
-        prot = [n for n, _ in t.molecules if t.moleculetype(n) is not None
-                and moleculetype_kind(t.moleculetype(n)) == "protein"]
-        if prot:
-            claims.append(f"{rec.path} declares {prot[:4]}")
+        mine = [n for n, _ in t.molecules if t.moleculetype(n) is not None
+                and moleculetype_kind(t.moleculetype(n)) == kind]
+        if mine:
+            claims.append(f"{rec.path} declares {mine[:4]}")
     if claims:
-        F[name] = _f(name, I, f"{cov}/{total} protein atoms covered, but " + "; ".join(claims[:3])
-                     + " — a master claims the protein without reproducing it (never regenerated over)")
+        F[name] = _f(name, I, f"{cov}/{total} {label} atoms covered, but " + "; ".join(claims[:3])
+                     + f" — a master claims the {label} without reproducing it (never regenerated over)")
         return
     if al is not None and al.mode == "declared" and res.library:
         from core.assembly.topology_alignment import align_inferred
@@ -121,17 +123,17 @@ def _protein_facet(res: Resolution, view, al, idx: list[int], covered: np.ndarra
         comp_cov = covered.copy()
         for b in inferred.blocks:
             mt = next((m for _, m in res.library if m.name == b.moleculetype), None)
-            if mt is not None and moleculetype_kind(mt) == "protein":
+            if mt is not None and moleculetype_kind(mt) == kind:
                 comp_cov[b.start:b.end] = True
         if int(comp_cov[idx].sum()) == total:
-            F[name] = _f(name, S, f"all {total} protein atoms covered: by component definitions not yet in "
+            F[name] = _f(name, S, f"all {total} {label} atoms covered: by component definitions not yet in "
                          f"the master ({sorted({b.moleculetype for b in inferred.blocks})[:6]})",
                          [_ev("topology_alignment", inferred.detail)])
             return
     if cov == 0:
-        F[name] = _f(name, A, f"no moleculetype covers the protein ({total} atoms)")
+        F[name] = _f(name, A, f"no moleculetype covers the {label} ({total} atoms)")
     else:
-        F[name] = _f(name, I, f"{cov}/{total} protein atoms covered")
+        F[name] = _f(name, I, f"{cov}/{total} {label} atoms covered")
 
 
 def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> MolecularState:
@@ -225,20 +227,10 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
     # ── facets ────────────────────────────────────────────────────────────
     F = st.facets
 
-    def class_facet(name, cls, label):
-        cov, total = coverage(cls)
-        if not total:
-            F[name] = _f(name, NA, f"no {label}")
-        elif cov == total:
-            F[name] = _f(name, S, f"all {total} {label} atoms covered by moleculetype definitions",
-                         [_ev("topology_alignment", al.detail if al else "")])
-        elif cov == 0:
-            F[name] = _f(name, A, f"no moleculetype covers the {label} ({total} atoms)")
-        else:
-            F[name] = _f(name, I, f"{cov}/{total} {label} atoms covered")
-
-    _protein_facet(res, view, al, cls_atoms.get("amino_acid", []), covered, F)
-    class_facet("membrane_topology", "lipid", "membrane")
+    _component_facet(res, view, al, cls_atoms.get("amino_acid", []), covered, F, "protein_topology", "protein",
+                     "protein")
+    _component_facet(res, view, al, cls_atoms.get("lipid", []), covered, F, "membrane_topology",
+                     ComponentType.MEMBRANE, "membrane")
 
     ligs = res.ligands
     if not ligs:
