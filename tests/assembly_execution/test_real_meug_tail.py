@@ -25,7 +25,8 @@ pytestmark = [requires_gmx, pytest.mark.membrane_regression,
                                  reason="real MEUG channel directory not available")]
 
 COPY = ["R2_MEUG_M2_box19p2.gro", "MUG.itp", "MUG_atomtypes.itp", "topol_DPP.itp", "posre_DPP.itp", "ions.mdp",
-        "em.mdp"] + [f"{k}_Protein_chain_{c}.itp" for k in ("topol", "posre") for c in "ABCDE"]
+        "em.mdp"] + [f"{k}_Protein_chain_{c}.itp" for k in ("topol", "posre") for c in "ABCDE"] + \
+       [f"strong_posre_{c}.itp" for c in "ABCDE"]       # nested in each posre_Protein_chain_X.itp
 TARGET = {"ions": {"neutralize": True, "concentration_M": 0.15, "concentration_basis": "box_volume",
                    "cation": "NA", "anion": "CL", "seed": 2026, "mdp": "ions.mdp"},
           # the 0.0001 e residue of rounded partial charges (reported, never altered) makes

@@ -24,7 +24,11 @@ Precedence at each coordinate position (the coordinates must match exactly in ev
    content of what they include — identical up to the moleculetype name, comments and number
    formatting) and differently named -> interchangeable: consumed once each in name order,
    recorded as ``equivalent_component_assignment`` (every assignment is the same model);
-5. anything else (any difference, or equivalence not establishable) -> ambiguous: a Decision.
+5. anything else (any difference, or equivalence not establishable) -> ambiguous: a Decision —
+   except when equivalence cannot be established because an ``#include`` of a candidate (in any
+   preprocessor branch, nested includes too) names a file that does not exist: that is a missing
+   input, recorded with the file and the include that references it (``unresolved_includes``),
+   never a choice between the candidates.
 """
 from __future__ import annotations
 
@@ -57,7 +61,8 @@ class Block:
 class ComponentTiling:
     blocks: list[Block] = field(default_factory=list)
     uncovered: list[dict] = field(default_factory=list)          # {resname, resnum, atom_range}
-    ambiguous: list[dict] = field(default_factory=list)          # {atom, candidates: [(name, source)]}
+    ambiguous: list[dict] = field(default_factory=list)          # {atom, candidates: [(name, source)], equivalence,
+    #                                                              unresolved_includes?}
     equivalent_choices: list[dict] = field(default_factory=list)
     relationship_assignments: list[dict] = field(default_factory=list)
     master_incoherent: Optional[str] = None
@@ -101,6 +106,12 @@ def _num(tok: str) -> str:
 def _block(text: str, name: str) -> Optional[list[str]]:
     """Lines of the ``[ moleculetype ]`` block named ``name`` (until the next moleculetype /
     system section)."""
+    span = _block_span(text, name)
+    return None if span is None else span[1]
+
+
+def _block_span(text: str, name: str) -> Optional[tuple[int, list[str]]]:
+    """(0-based index of the first line, lines) of the moleculetype block named ``name``."""
     import re
     lines = text.splitlines()
     starts = [i for i, l in enumerate(lines) if re.match(r"^\s*\[\s*moleculetype\s*\]", l.split(";", 1)[0], re.I)]
@@ -110,7 +121,7 @@ def _block(text: str, name: str) -> Optional[list[str]]:
             end = starts[k + 1] if k + 1 < len(starts) else next(
                 (i for i in range(st + 1, len(lines))
                  if re.match(r"^\s*\[\s*(system|molecules)\s*\]", lines[i].split(";", 1)[0], re.I)), len(lines))
-            return lines[st:end]
+            return st, lines[st:end]
     return None
 
 
@@ -156,6 +167,55 @@ def _normalize(lines: list[str], here: Path, depth: int, skip_name: bool) -> Opt
             tok, named = ["<name>"] + tok[1:], True
         out.append((section, tuple(_num(t) for t in tok)))
     return tuple(out)
+
+
+def unresolved_includes(mt: MoleculeType) -> list[dict]:
+    """Every ``#include`` reachable from the moleculetype's block — in any preprocessor branch,
+    following nested includes — whose target file does not exist (exactly the includes that make
+    ``semantic_signature`` unestablishable).  Each record names the missing file and the include
+    that references it: ``{include, missing, referenced_by, line}`` (1-based line)."""
+    try:
+        text = Path(mt.source).read_text(errors="replace")
+    except OSError:
+        return []
+    span = _block_span(text, mt.name)
+    if span is None:
+        return []
+    out: list[dict] = []
+    seen: set[Path] = set()
+
+    def walk(lines: list[str], first: int, src: Path, depth: int) -> None:
+        for k, raw in enumerate(lines):
+            m = _DIRECTIVE.match(raw.split(";", 1)[0].strip())
+            if not m:
+                continue
+            target = src.parent / m.group(1)
+            if not target.is_file():
+                rec = {"include": m.group(1), "missing": str(target), "referenced_by": str(src),
+                       "line": first + k + 1}
+                if rec not in out:
+                    out.append(rec)
+            elif depth < 8 and target.resolve() not in seen:
+                seen.add(target.resolve())
+                walk(target.read_text(errors="replace").splitlines(), 0, target, depth + 1)
+
+    walk(span[1], span[0], Path(mt.source), 0)
+    return out
+
+
+def missing_include_message(ambs: list[dict], rel=str) -> str:
+    """One blocking input error for ambiguities whose equivalence the same unresolved includes
+    prevent (e.g. every chain block of a multi-chain protein)."""
+    recs: list[dict] = []
+    for a in ambs:
+        recs += [r for r in a["unresolved_includes"] if r not in recs]
+    files = "; ".join(f"{rel(r['missing'])} (#include \"{r['include']}\" at {rel(r['referenced_by'])}:{r['line']})"
+                      for r in recs)
+    blocks = ", ".join(f"{a['atom']} ({a['resname']})" for a in ambs)
+    names = ", ".join(dict.fromkeys(n for a in ambs for n, _ in a["candidates"]))
+    return (f"missing input file(s): {files} — topology equivalence of the components [{names}] describing "
+            f"the coordinate block(s) at atom {blocks} cannot be established without them; provide the "
+            "file(s) (no component is chosen, nothing is guessed)")
 
 
 def verified_component_pins(res, coordinates_aid: Optional[str]) -> dict[int, Path]:
@@ -304,9 +364,16 @@ def tile_components(view, master: Optional[ParsedTopology], components: list[Can
                     "ordering_rule": "least-used first, then moleculetype name, then source path"})
             else:
                 trip = sorted((c.mt.name, str(c.source), c.aid or str(c.source)) for c in hit)
-                out.ambiguous.append({"atom": pos + 1, "resname": view.resname[pos],
-                                      "candidates": [(n, s_) for n, s_, _ in trip], "aids": [a for _, _, a in trip],
-                                      "equivalence": "not established" if None in sigs else "different definitions"})
+                missing: list[dict] = []
+                for c in sorted(hit, key=lambda c: str(c.source)):
+                    if sig(c) is None:
+                        missing += [r for r in unresolved_includes(c.mt) if r not in missing]
+                rec = {"atom": pos + 1, "resname": view.resname[pos],
+                       "candidates": [(n, s_) for n, s_, _ in trip], "aids": [a for _, _, a in trip],
+                       "equivalence": "not established" if None in sigs else "different definitions"}
+                if missing:
+                    rec["unresolved_includes"] = missing
+                out.ambiguous.append(rec)
         c = hit[0]
         use[c.mt.name] = use.get(c.mt.name, 0) + 1
         out.blocks.append(Block(pos, pos + c.mt.n_atoms, c.mt.name, c.source, c.from_master))

@@ -27,7 +27,8 @@ pytestmark = [requires_gmx, pytest.mark.membrane_regression,
                                  reason="real MEUG channel directory not available")]
 
 COPY = ["R2_MEUG_intermediate_M2.gro", "MUG_0525BB.gro", "MEUGitp", "topol_DPP.itp", "posre_DPP.itp"] + \
-       [f"{k}_Protein_chain_{c}.itp" for k in ("topol", "posre") for c in "ABCDE"]
+       [f"{k}_Protein_chain_{c}.itp" for k in ("topol", "posre") for c in "ABCDE"] + \
+       [f"strong_posre_{c}.itp" for c in "ABCDE"]       # nested in each posre_Protein_chain_X.itp
 STUDY_NORMAL_NM = 19.2                                  # the study's explicit choice
 
 

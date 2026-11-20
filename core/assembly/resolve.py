@@ -97,6 +97,8 @@ class Resolution:
     decisions: list[Decision] = field(default_factory=list)
     ligands: list[LigandResolution] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    #: blocking input errors (a file the inputs reference does not exist); never a Decision
+    input_errors: list[str] = field(default_factory=list)
     #: component artifact id -> companion artifact id (e.g. ligand ITP -> its atomtypes ITP),
     #: proven by the outputs of one verified provenance sidecar — never by file names
     companions: dict[str, str] = field(default_factory=dict)
@@ -772,29 +774,53 @@ def _ligand_decision(res: Resolution, lr: LigandResolution, did: str, cands: lis
 def _component_decisions(res: Resolution) -> None:
     """Several non-equivalent first-class definitions fit the same coordinate block of a frontier
     the master does not fully describe: a Decision (keys = artifact ids, fingerprint-bound) —
-    never the first candidate."""
+    never the first candidate.  When equivalence cannot be established because an include of a
+    candidate is missing, that is a blocking input error naming the file — not a Decision."""
     al, view = res.frontier_alignment, res.frontier_view
     if view is None or (al is not None and al.consistent):
         return
     from core.assembly.component_assembly import (
-        ambiguity_id, component_candidates, tile_components, verified_component_pins,
+        ambiguity_id, component_candidates, missing_include_message, tile_components, verified_component_pins,
     )
     master = res.frontier_topology
     tiling = tile_components(view, master, component_candidates(res, master),
                              verified_component_pins(res, res.frontier.coordinates))
+    root = Path(res.discovery.root).resolve()
+
+    def rel(p: str) -> str:
+        try:
+            return str(Path(p).resolve().relative_to(root))
+        except ValueError:
+            return str(p)
+    missing: dict[tuple, list[dict]] = {}         # one error per set of missing files
     for amb in tiling.ambiguous:
+        if amb.get("unresolved_includes"):
+            key = tuple(sorted((r["missing"], r["referenced_by"], r["line"]) for r in amb["unresolved_includes"]))
+            missing.setdefault(key, []).append(amb)
+            continue
         did = ambiguity_id(amb["aids"])
         if res.decision(did) is not None:
             continue
         options = [DecisionOption(key=aid, label=f"{name} ({res.record(aid).path if aid in res.topologies else aid})")
                    for (name, _), aid in zip(amb["candidates"], amb["aids"])]
-        dec = Decision(id=did, question=f"Several non-equivalent topology components describe the coordinate "
-                       f"block at atom {amb['atom']} ({amb['resname']}); which one is it?",
-                       context="Each matches the coordinates exactly; their parameters differ.", options=options)
+        if amb["equivalence"] == "different definitions":
+            question = (f"Several non-equivalent topology components describe the coordinate block at atom "
+                        f"{amb['atom']} ({amb['resname']}); which one is it?")
+            context = "Each matches the coordinates exactly; their parameters differ."
+        else:
+            question = (f"Several topology components describe the coordinate block at atom {amb['atom']} "
+                        f"({amb['resname']}) and their equivalence cannot be established; which one is it?")
+            context = ("Each matches the coordinates exactly; at least one definition could not be read or "
+                       "compared, so their parameters may or may not differ.")
+        dec = Decision(id=did, question=question, context=context, options=options)
         chosen = res.options.decisions.get(did)
         if chosen in [o.key for o in options]:
             dec.resolved_key, dec.resolved_by = chosen, "user"
         res.decisions.append(dec)
+    for ambs in missing.values():
+        msg = missing_include_message(ambs, rel)
+        if msg not in res.input_errors:
+            res.input_errors.append(msg)
 
 
 def _finalize_statuses(res: Resolution) -> None:

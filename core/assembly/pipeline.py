@@ -150,6 +150,13 @@ def reason(root: Path, options: Optional[AssembleOptions] = None, *,
         for d in res.decisions:
             d.blocking = False
     plan = plan_assembly(state, pending_decisions=pending)
+    if res.input_errors:                        # missing input files block; they are never a Decision
+        if state.progress == Progress.SIMULATION_STARTED:
+            res.warnings.extend(res.input_errors)
+        else:
+            plan.blocking_reasons.extend(res.input_errors)
+            if plan.status != "decision_required":
+                plan.status = "blocked"
     resolved = {d.id: d.resolved_key for d in res.decisions if d.resolved_key is not None}
     fp, _ = state_fingerprint(state, frontier, attestations=sorted(applied_ids), decisions=resolved,
                               target_hash=target_hash,

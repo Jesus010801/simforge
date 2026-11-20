@@ -19,7 +19,8 @@ pytestmark = pytest.mark.skipif(not (MEUG / "R2_MEUG_intermediate_M2.gro").is_fi
                                 reason="real MEUG channel directory not available")
 
 REDUCED = ["R2_MEUG_intermediate_M2.gro", "MUG_0525BB.gro", "MEUGitp", "topol_DPP.itp", "posre_DPP.itp"] + \
-          [f"topol_Protein_chain_{c}.itp" for c in "ABCDE"] + [f"posre_Protein_chain_{c}.itp" for c in "ABCDE"]
+          [f"topol_Protein_chain_{c}.itp" for c in "ABCDE"] + [f"posre_Protein_chain_{c}.itp" for c in "ABCDE"] + \
+          [f"strong_posre_{c}.itp" for c in "ABCDE"]       # nested in each posre_Protein_chain_X.itp
 
 
 @pytest.fixture(scope="module")

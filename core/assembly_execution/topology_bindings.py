@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from core.assembly.component_assembly import (
-    ambiguity_id, component_candidates, tile_components, verified_component_pins,
+    ambiguity_id, component_candidates, missing_include_message, tile_components, verified_component_pins,
 )
 from core.assembly.target import AssemblyTarget
 from core.assembly_execution.bindings import Binding, BindingKind, BoundCall, Stop, parameter_decision
@@ -120,6 +120,8 @@ class AssembleTopologyBinding(Binding):
                         f"moleculetypes: {tiling.name_conflicts[:3]} — not repaired automatically")
         if tiling.ambiguous:                    # normally already a pending resolution Decision
             a = tiling.ambiguous[0]
+            if a.get("unresolved_includes"):    # a missing input, never a choice
+                return Stop(StopReason.BLOCKED, f"{self.operation}: {missing_include_message([a])}")
             return Stop(StopReason.DECISION_REQUIRED, f"{self.operation}: several non-equivalent topology "
                         f"components fit the block at atom {a['atom']} ({a['resname']}): answer "
                         f"--decide {ambiguity_id(a['aids'])}=<artifact id>")
