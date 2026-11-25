@@ -22,7 +22,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Union
 
+from core.assembly.adapters.topology import atom_mass
 from core.assembly.classify import generic_name
+from core.assembly.resolve import ligand_atomtypes
 from core.assembly.target import AssemblyTarget
 from core.assembly_execution.bindings import (
     Binding, BindingKind, BoundCall, ExecutionContext, Stale, Stop, parameter_decision,
@@ -171,17 +173,26 @@ class PlaceLigandBinding(Binding):
                    "velocity_policy": t.velocity_policy,
                    "mapping_fingerprints": [mapping.pose.digest, mapping.parameterization_topology.digest,
                                             mapping.parameterization_geometry.digest]}
+        # a topology without its own masses: the same atomtypes the resolution identified it with
+        res, aid, ref_types = ctx.observation.resolution, lr.accepted_artifact, None
+        own = res.topologies[aid].atomtypes
+        missing = sorted({a.atype for a in lr.accepted_moleculetype.atoms if atom_mass(a, own) is None})
+        if missing:
+            system = ligand_atomtypes(res, aid)
+            ref_types = {k: system[k] for k in missing if k in system}
+            request["reference_masses"] = {k: (system[k].mass if k in system else None) for k in missing}
         inputs = {"coordinates": gro, "parameterized_topology": itp, "parameterized_geometry": geo}
         key = call_key(self.operation, request, {r: sha256_file(p) or "" for r, p in inputs.items()})
         return BoundCall(operation=self.operation, request=request, inputs=inputs, key=key,
                          outputs={"coordinates": ctx.workspace.artifact_path("place-ligand", key, ".gro")},
-                         data={"mapping": mapping, "policy": policy})
+                         data={"mapping": mapping, "policy": policy, "reference_atomtypes": ref_types})
 
     def run(self, call, ctx):
         from core.ligand_ops.pose import place_ligand
         res = place_ligand(call.inputs["coordinates"], call.inputs["parameterized_geometry"],
                            call.inputs["parameterized_topology"], call.data["mapping"], call.outputs["coordinates"],
-                           policy=call.data["policy"], velocity_policy=call.request["velocity_policy"], reuse=True)
+                           policy=call.data["policy"], velocity_policy=call.request["velocity_policy"], reuse=True,
+                           reference_atomtypes=call.data["reference_atomtypes"])
         out = _outcome(ctx, res)
         tr = res.transfer
         if tr is not None:

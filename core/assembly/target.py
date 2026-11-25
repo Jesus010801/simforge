@@ -120,7 +120,11 @@ SIMFORGE_DEFAULT_IONIZATION = "SIMFORGE_DEFAULT_IONIZATION"
 
 class LigandTarget(_Frozen):
     """Ligand preparation policy (S3 conventions).  ``moleculetype_name`` is required only
-    when the parameterization carries a generic name (LigParGen UNK/LIG/MOL/...)."""
+    when the parameterization carries a generic name (LigParGen UNK/LIG/MOL/...).
+
+    Stating ``moleculetype_name`` explicitly requests that ligand: it must be identified in the
+    coordinates (by residue name, or by an accepted/high-confidence parameterization of that or
+    a generic name) whatever its size, otherwise the plan is blocked."""
     namespace_policy: Literal["component", "colliding"] = "component"
     moleculetype_name: Optional[str] = None
     velocity_policy: Literal["reject", "drop_all"] = "reject"

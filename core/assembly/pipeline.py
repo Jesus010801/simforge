@@ -104,7 +104,9 @@ def _resolve(root: Path, options: AssembleOptions, decisions: dict[str, str], li
     return resolve(disc, ResolverOptions(allow_order_mapping=order,
                                          fit_threshold_nm=options.fit_threshold_nm,
                                          pose_transfer_threshold_nm=options.pose_transfer_threshold_nm,
-                                         decisions=dict(decisions), lineage=lineage))
+                                         decisions=dict(decisions), lineage=lineage,
+                                         requested_ligand=(options.target.ligand.moleculetype_name
+                                                           if options.target else None)))
 
 
 def reason(root: Path, options: Optional[AssembleOptions] = None, *,

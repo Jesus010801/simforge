@@ -97,7 +97,16 @@ class Composition:
         }
 
 
-def compose(view: StructureView) -> Composition:
+def assembly_level(comp: Composition) -> int:
+    if comp.water_molecules:
+        return 3 if comp.ions else 2
+    return 1 if len([k for k in comp.kinds() if k in SOLUTE_KINDS]) >= 2 else 0
+
+
+def compose(view: StructureView, requested_ligand: Optional[str] = None) -> Composition:
+    """``requested_ligand``: component identity the target asks for explicitly.  A non-polymer
+    residue carrying that name is a ligand whatever its size: the heavy-atom threshold only
+    screens residues nobody identified."""
     comp = Composition(n_atoms=view.n_atoms)
     records = []
     names: dict[str, set] = {}
@@ -122,7 +131,8 @@ def compose(view: StructureView) -> Composition:
     residue_by_first = {r.start + 1: r for r in view.residues()}
     for cand in scan.candidates:
         r = residue_by_first[cand.atom_ids[0]]
-        kind = ComponentType.LIGAND if cand.heavy_atoms >= LIGAND_MIN_HEAVY_ATOMS else "other"
+        requested = bool(requested_ligand) and r.resname == requested_ligand[:5]
+        kind = ComponentType.LIGAND if requested or cand.heavy_atoms >= LIGAND_MIN_HEAVY_ATOMS else "other"
         comp.small_molecules.append(SmallMolecule(
             resname=r.resname, resnum=r.resnum, chain=r.chain, start=r.start, end=r.end,
             heavy_atoms=cand.heavy_atoms, hydrogens=(r.end - r.start) - cand.heavy_atoms, kind=kind))
@@ -134,13 +144,7 @@ def compose(view: StructureView) -> Composition:
                 heavy_atoms=heavy, hydrogens=(r.end - r.start) - heavy, kind=ComponentType.COFACTOR))
     comp.small_molecules.sort(key=lambda s: s.start)
 
-    solutes = [k for k in comp.kinds() if k in SOLUTE_KINDS]
-    if comp.water_molecules:
-        comp.level = 3 if comp.ions else 2
-    elif len(solutes) >= 2:
-        comp.level = 1
-    else:
-        comp.level = 0
+    comp.level = assembly_level(comp)
     return comp
 
 

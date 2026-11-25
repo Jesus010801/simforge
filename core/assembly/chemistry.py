@@ -166,6 +166,21 @@ def perceive_bonds(elements: list[str], coords: np.ndarray) -> tuple[set[tuple[i
     return bonds, uncertain, clashes
 
 
+def stretched_bonds(elements: list[str], bonds, coords: np.ndarray) -> list[tuple[int, int, float]]:
+    """Declared bonds these coordinates cannot hold (longer than the upper perception limit).  Atom
+    names say a geometry belongs to a topology; only its bonds show that each atom is the one the
+    topology means (generic LigParGen names are shared by different molecules)."""
+    out = []
+    for i, j in sorted({(min(b), max(b)) for b in bonds if b[0] != b[1]}):
+        if not (0 <= i < len(elements) and 0 <= j < len(elements)):
+            continue
+        ri, rj = COVALENT_RADII_NM.get(elements[i]), COVALENT_RADII_NM.get(elements[j])
+        d = float(np.linalg.norm(coords[i] - coords[j]))
+        if ri is not None and rj is not None and d > ri + rj + GREY_ZONE_NM[1]:
+            out.append((i, j, round(d, 4)))
+    return out
+
+
 def _valence_violations(elements: list[str], bonds: set[tuple[int, int]]) -> list[int]:
     deg = [0] * len(elements)
     for i, j in bonds:

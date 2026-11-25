@@ -12,6 +12,7 @@ from typing import Optional
 import numpy as np
 
 from analysis.campaign.models import ComponentType
+from analysis.campaign.structure.entities import LIGAND_MIN_HEAVY_ATOMS
 from analysis.campaign.structure.residue_classes import classify_resname
 from core.assembly.adapters.forcefield import atomtype_collisions
 from core.assembly.adapters.topology import MoleculeType
@@ -220,7 +221,8 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
             topology_molecules=[lr.covering_moleculetype] if lr.covering_moleculetype else [],
             classification=Classification.from_evidence(sm.kind, [_ev(
                 "non_polymer_entity", f"unknown-class residue with {sm.heavy_atoms} heavy atoms "
-                "(>= ligand screening threshold)", Strength.MODERATE, [cid])])))
+                + ("(>= ligand screening threshold)" if sm.heavy_atoms >= LIGAND_MIN_HEAVY_ATOMS else
+                   "(below the ligand screening threshold; requested by target.ligand.moleculetype_name)"), Strength.MODERATE, [cid])])))
         if rep is not None and rep.pose_transfer == "skip":
             in_place[lid] = _ev("geometry_in_pose_frame", rep.pose_transfer_reason, Strength.STRONG, [cid])
 

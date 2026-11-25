@@ -21,7 +21,7 @@ import numpy as np
 
 from core.assembly.adapters.structure import read_gro
 from core.assembly.adapters.topology import atom_mass, parse_topology
-from core.assembly.chemistry import element_from_mass, element_from_name
+from core.assembly.chemistry import element_from_mass, element_from_name, stretched_bonds
 from core.ligand_ops.gro_splice import (
     GroSpliceError, has_velocities, read_gro_text, splice_residue, strip_velocities, write_gro_text,
 )
@@ -109,9 +109,13 @@ def _residue_at(view, start0: int, end0: int):
 def place_ligand(system_gro: Path, parameterized_gro: Path, parameterized_itp: Path, mapping: LigandMapping,
                  output_gro: Path, *, policy: Optional[PoseTransferPolicy] = None,
                  velocity_policy: Literal["reject", "drop_all"] = "reject", overwrite: bool = False,
-                 reuse: bool = False, execute: bool = True,
-                 provenance_path: Optional[Path] = None) -> PlaceLigandResult:
-    """Replace the coordinate-only pose residue by the parameterized ligand, in place."""
+                 reuse: bool = False, execute: bool = True, provenance_path: Optional[Path] = None,
+                 reference_atomtypes: Optional[dict] = None) -> PlaceLigandResult:
+    """Replace the coordinate-only pose residue by the parameterized ligand, in place.
+
+    ``reference_atomtypes``: atomtypes of the system supplying the masses (hence the elements) of
+    atoms whose types the ligand topology itself does not define; its own definitions and explicit
+    ``[ atoms ]`` masses win, as in the assembled topology."""
     system_gro, parameterized_gro, parameterized_itp = Path(system_gro), Path(parameterized_gro), Path(parameterized_itp)
     output_gro = Path(output_gro)
     prov = Path(provenance_path) if provenance_path else default_provenance_path(output_gro)
@@ -141,7 +145,11 @@ def place_ligand(system_gro: Path, parameterized_gro: Path, parameterized_itp: P
     pgeo = read_gro(parameterized_gro)
     names = [a.name for a in mt.atoms]
     lig_resname = mt.atoms[0].resname
-    elements = [element_from_mass(atom_mass(a, topo.atomtypes)) for a in mt.atoms]
+    types = {**(reference_atomtypes or {}), **topo.atomtypes}
+    elements = [element_from_mass(atom_mass(a, types)) for a in mt.atoms]
+    if any(atom_mass(a, topo.atomtypes) is None for a in mt.atoms):     # provenance / reuse identity
+        req["reference_masses"] = {a.atype: atom_mass(a, types) for a in mt.atoms if atom_mass(a, topo.atomtypes) is None}
+        res.request = req
     n_h = sum(1 for e in elements if e == "H")
     if [n[:5] for n in pgeo.atomname] != [n[:5] for n in names]:
         V.append(Violation(field="parameterized_geometry", message="atom sequence of the parameterized geometry "
@@ -160,6 +168,18 @@ def place_ligand(system_gro: Path, parameterized_gro: Path, parameterized_itp: P
             res.warnings.append(f"residue {r.resnum} already is {lig_resname} with the parameterized atom sequence")
             return res
 
+    unresolved = sorted({a.atype for a in mt.atoms if atom_mass(a, types) is None})
+    if unresolved:
+        V.append(Violation(field="parameterized_topology", message=f"mass unresolved for atom type(s) {unresolved[:6]}: "
+                           "not in [ atoms ], the topology's [ atomtypes ] or the system's atomtypes"))
+        return res
+    bad = stretched_bonds(elements, mt.bonds, pgeo.coords)
+    if bad:
+        i, j, d = bad[0]
+        V.append(Violation(field="parameterized_geometry", message=f"{len(bad)} bond(s) of {mt.name} do not exist in "
+                           f"{parameterized_gro.name} (e.g. {names[i]}-{names[j]} {d} nm): not a geometry of this "
+                           "topology"))
+        return res
     for msg in stale_bindings(mapping, pose=system_gro, topology=parameterized_itp, geometry=parameterized_gro):
         V.append(Violation(field="mapping", message=msg))
     if not confidence_ok(mapping):

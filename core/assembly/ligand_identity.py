@@ -54,6 +54,14 @@ DEFAULT_FIT_THRESHOLD_NM = 0.20
 #: geometry already sits in the pose and transfer is redundant.  Configurable.
 DEFAULT_POSE_TRANSFER_THRESHOLD_NM = 0.01
 MAX_ISOMORPHISMS = 5000
+#: Stereochemistry is only questioned for a superposition this close (nm, largest heavy-atom
+#: displacement) — the rigid placement tolerance; anything looser is never placed.
+STEREO_FIT_TOLERANCE_NM = 0.02
+#: Two role assignments are told apart by the pose's own 1-2/1-3 distances (which no mirror image
+#: changes) when one deviates at least this much more (nm) AND at least twice as much.  Refusing a
+#: geometry takes the larger margin: anything between is left to an explicit selection.
+STEREO_ACCEPT_MARGIN_NM = 0.002
+STEREO_REFUSE_MARGIN_NM = 0.004
 
 
 @dataclass
@@ -83,6 +91,9 @@ class MappingReport:
     mirror_fit_rmsd_nm: Optional[float] = None
     second_best_fit_rmsd_nm: Optional[float] = None
     hydrogens_to_transfer: int = 0
+    #: would the superposed geometry have another configuration than the pose?
+    stereochemistry: str = "consistent"          # consistent | incompatible | undetermined
+    stereochemistry_detail: str = ""
     classification: Optional[Classification] = None
 
     def to_dict(self) -> dict:
@@ -111,6 +122,7 @@ class MappingReport:
                 "mirror_fit_rmsd_nm": self.mirror_fit_rmsd_nm,
                 "second_best_fit_rmsd_nm": self.second_best_fit_rmsd_nm,
             },
+            "stereochemistry": {"status": self.stereochemistry, "detail": self.stereochemistry_detail},
             "pose_transfer": {
                 "decision": self.pose_transfer,
                 "threshold_nm": self.pose_transfer_threshold_nm,
@@ -232,6 +244,80 @@ def _mirror_rmsd(mapping: dict[int, int], ref: HeavyGraph, pose: HeavyGraph) -> 
     return float(align(a, b)[2])
 
 
+def _configuration(g: HeavyGraph, centre: int, nbrs: list[int]) -> int:
+    v = g.coords[nbrs] - g.coords[centre]
+    v = v / np.linalg.norm(v, axis=1)[:, None]
+    vol = float(np.linalg.det(v))
+    return 0 if abs(vol) < 0.2 else (1 if vol > 0 else -1)
+
+
+def _stereochemistry(best: dict[int, int], isos: list[dict[int, int]], ref: HeavyGraph, pose: HeavyGraph,
+                     truncated: bool, pose_has_hydrogens: bool) -> tuple[str, str]:
+    """A heavy-atom isomorphism may exchange branches that differ only in hydrogens (vinyl/ethyl,
+    CHO/CH2OH, NH3+/NH2): the opposite enantiomer then superposes closely on the pose.  The topology
+    (hydrogens included) says which isomorphisms are real symmetries; the others assign different
+    roles to the pose atoms, and only one role assignment can be the pose's.
+
+    For every role assignment under which this geometry has another configuration than the pose,
+    compare how well the pose's 1-2/1-3 distances — independent of configuration and of rigid
+    motion — support it and the superposed one."""
+    idx = sorted(best)
+    moved, _, _ = align(ref.coords[idx], pose.coords[[best[i] for i in idx]])
+    if float(np.linalg.norm(moved - pose.coords[[best[i] for i in idx]], axis=1).max()) > STEREO_FIT_TOLERANCE_NM:
+        return "consistent", ""                    # never placed: the geometry gates already refuse it
+    centres = [i for i in range(ref.n) if len(ref.adj[i]) >= 3 and (
+        len(ref.adj[i]) + ref.h_count[i] == 4 or (ref.elements[i] in ("S", "P") and len(ref.adj[i]) == 3))]
+    if not centres:
+        return "consistent", ""
+    if truncated:
+        return "undetermined", "too many heavy-atom isomorphisms to exclude another configuration"
+
+    def h_roles(m):                                # reference hydrogens each pose atom would carry
+        return tuple(h for _, h in sorted((m[i], ref.h_count[i]) for i in m))
+    classes: dict[tuple, list[dict[int, int]]] = {}
+    for m in isos:
+        classes.setdefault(h_roles(m), []).append(m)
+    if len(classes) == 1:
+        return "consistent", ""
+    nbrs = {c: sorted(ref.adj[c])[:3] for c in centres}
+
+    def same_configuration(m):
+        for c in centres:
+            r, p = _configuration(ref, c, nbrs[c]), _configuration(pose, m[c], [m[k] for k in nbrs[c]])
+            if r and p and r != p:
+                return False
+        return True
+    pairs = sorted({(min(i, j), max(i, j)) for c in range(ref.n) for i in ref.adj[c] for j in ref.adj[c] if i != j}
+                   | {(min(i, j), max(i, j)) for i in range(ref.n) for j in ref.adj[i]})
+    pi, pj = np.array(pairs).T
+    dref = np.linalg.norm(ref.coords[pi] - ref.coords[pj], axis=1)
+
+    def deviation(ms):
+        return min(float(np.sqrt(((np.linalg.norm(pose.coords[[m[i] for i in pi]] - pose.coords[[m[j] for j in pj]],
+                                                  axis=1) - dref) ** 2).mean())) for m in ms)
+    own = h_roles(best)
+    d_own, verdict, detail = deviation(classes[own]), "consistent", ""
+    for roles, ms in sorted(classes.items()):
+        if roles == own or any(same_configuration(m) for m in ms):
+            continue
+        if pose_has_hydrogens:                     # the pose says itself which atoms carry hydrogens
+            seen = tuple(pose.h_count)
+            if seen == own:
+                continue
+            if seen == roles:
+                return "incompatible", "the pose's hydrogens assign its branches the other way round"
+        d = deviation(ms)
+        if d_own - d >= STEREO_REFUSE_MARGIN_NM and d_own >= 2 * d:
+            return "incompatible", (f"opposite configuration: it superposes only by exchanging branches that differ in "
+                                    f"hydrogens (1-2/1-3 distance deviation {d_own:.4f} nm, against {d:.4f} nm for the "
+                                    "assignment that reveals the inversion)")
+        if not (d - d_own >= STEREO_ACCEPT_MARGIN_NM and d >= 2 * d_own):
+            verdict, detail = "undetermined", (
+                f"branches that differ only in hydrogens cannot be told apart in the pose (1-2/1-3 distance deviation "
+                f"{d_own:.4f} nm, {d:.4f} nm exchanged): either enantiomer may be meant")
+    return verdict, detail
+
+
 def _name_similarity(a: str, b: str) -> bool:
     a, b = a.upper(), b.upper()
     if not a or not b:
@@ -312,6 +398,9 @@ def match_ligand(ref_graph: MolGraph, pose_graph: MolGraph, *,
                 distinct = [g for g, _ in scored if abs(g.fit_rmsd - best.fit_rmsd) > 1e-6]
                 rep.second_best_fit_rmsd_nm = round(distinct[0].fit_rmsd, 5) if distinct else None
                 rep.mirror_fit_rmsd_nm = round(_mirror_rmsd(dict(key), rh, ph), 5)
+                rep.stereochemistry, rep.stereochemistry_detail = _stereochemistry(
+                    dict(key), isos, rh, ph, truncated,
+                    pose_has_hydrogens=bool(rep.pose_hydrogens) and rep.pose_hydrogens == rep.reference_hydrogens)
             else:
                 rep.mapping = dict(sorted(isos[0].items()))
         else:

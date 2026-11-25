@@ -30,13 +30,16 @@ from typing import Optional
 
 import numpy as np
 
+from analysis.campaign.models import ComponentType
+from analysis.campaign.structure.entities import LIGAND_MIN_HEAVY_ATOMS
 from core.assembly.adapters.forcefield import ForceFieldView, read_forcefield
 from core.assembly.adapters.sniff import RECOGNIZED_NOT_ADAPTED
 from core.assembly.adapters.structure import StructureView, read_structure
 from core.assembly.adapters.topology import MoleculeType, ParsedTopology, atom_mass, parse_topology
-from core.assembly.chemistry import graph_from_coordinates, graph_from_topology
+from core.assembly.chemistry import element_from_mass, graph_from_coordinates, graph_from_topology, stretched_bonds
 from core.assembly.classify import (
-    Composition, SmallMolecule, classify_structure, classify_topology_file, compose, moleculetype_kind,
+    Composition, SmallMolecule, assembly_level, classify_structure, classify_topology_file, compose, generic_name,
+    moleculetype_kind,
 )
 from core.assembly.discovery import DiscoveredArtifact, Discovery
 from core.assembly.ligand_identity import (
@@ -65,6 +68,8 @@ class ResolverOptions:
     decisions: dict[str, str] = field(default_factory=dict)
     data_dir: Optional[Path] = None
     lineage: Optional[object] = None            # core.assembly.lineage.Lineage
+    #: ligand identity the target requests explicitly (target.ligand.moleculetype_name)
+    requested_ligand: Optional[str] = None
 
 
 @dataclass
@@ -146,7 +151,7 @@ def _parse_all(res: Resolution) -> None:
         try:
             if fmt in ("gro", "pdb"):
                 view = read_structure(a.abspath, fmt)
-                comp = compose(view)
+                comp = compose(view, res.options.requested_ligand)
                 res.views[rec.id], res.comps[rec.id] = view, comp
                 rec.role = classify_structure(view, comp)
                 rec.summary.update(comp.to_dict())
@@ -591,111 +596,428 @@ def _simulation_evidence(res: Resolution) -> None:
 # 6. ligands: pose <-> parameterization
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _geometry_for(res: Resolution, mt: MoleculeType) -> Optional[tuple[str, np.ndarray]]:
-    """A fragment coordinate artifact whose full atom sequence equals ``mt``."""
-    sig = [(a.resname[:5], a.name[:5]) for a in mt.atoms]
-    for aid in sorted(res.views):
-        v = res.views[aid]
+@dataclass
+class _GeometryChoice:
+    """Parameterized geometries of one moleculetype (distinct coordinates; equal copies collapsed)."""
+    options: list[tuple[str, np.ndarray, str]] = field(default_factory=list)      # (artifact id, coords, evidence)
+    chosen: Optional[tuple[str, np.ndarray, str]] = None
+    #: artifacts with the atom sequence whose coordinates contradict the topology's bonds
+    contradicted: dict[str, str] = field(default_factory=dict)
+    #: artifacts whose configuration relative to the pose the inputs cannot establish
+    undetermined: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def unusable(self) -> bool:
+        """Only geometries of another molecule (or broken ones) carry the atom sequence."""
+        return bool(self.contradicted) and not self.options
+
+    @property
+    def ambiguous(self) -> bool:
+        return len(self.options) > 1 or bool(self.undetermined)
+
+
+def _source_artifact(res: Resolution, mt: MoleculeType) -> Optional[str]:
+    """The artifact whose own file defines ``mt`` (a library entry may name an including file)."""
+    src = Path(mt.source).resolve()
+    return next((a.record.id for a in res.discovery.artifacts
+                 if _active(a) and a.record.id in res.topologies and a.abspath.resolve() == src), None)
+
+
+def _identity_ancestors(res: Resolution, mt: MoleculeType) -> list[tuple[str, MoleculeType, str]]:
+    """Moleculetypes ``mt`` descends from through verified identity-preserving lineage (e.g. the
+    generic 'UNK' definition it was normalized from): same atoms, possibly another name."""
+    lin = res.options.lineage
+    own = _source_artifact(res, mt) if lin is not None else None
+    if own is None:
+        return []
+    out = []
+    for _, other in res.library:
+        aid = _source_artifact(res, other)
+        if aid is None or aid == own or [(a.name, a.charge, a.mass) for a in other.atoms] != \
+                [(a.name, a.charge, a.mass) for a in mt.atoms]:
+            continue
+        chain, _ = lin.identity_chain(_sha(res, aid), _sha(res, own))
+        if chain:
+            out.append((aid, other, " -> ".join(f"{e.operation} [{e.origin}]" for e in chain)))
+    return out
+
+
+def ligand_atomtypes(res: Resolution, aid: str) -> dict:
+    """Atomtypes in force for the component topology ``aid``, by the precedence of the assembled
+    topology: system (active master, else the single project force field of an explicitly requested
+    ligand) < proven companion atomtypes < the component's own file.  Explicit ``[ atoms ]`` masses
+    override all of them (``atom_mass``)."""
+    out: dict = {}
+    if res.frontier_topology is not None:
+        out.update(res.frontier_topology.atomtypes)
+    elif res.options.requested_ligand and len(res.forcefields) == 1:
+        out.update(next(iter(res.forcefields.values())).atomtypes)
+    for a in (res.companions.get(aid), aid):
+        if a in res.topologies:
+            out.update(res.topologies[a].atomtypes)
+    return out
+
+
+def _unresolved_masses(res: Resolution, aid: str, mt: MoleculeType) -> list[str]:
+    types = ligand_atomtypes(res, aid)
+    return sorted({a.atype for a in mt.atoms if atom_mass(a, types) is None})
+
+
+def _geometry_for(res: Resolution, aid: str, mt: MoleculeType, decision_id: str) -> _GeometryChoice:
+    """Fragment coordinates whose full atom sequence equals ``mt`` or a definition ``mt`` was
+    derived from (identity-preserving lineage): renaming a component does not orphan its
+    geometry.  Its coordinates must also hold the bonds of ``mt``: names alone may belong to
+    another molecule.  Several distinct geometries are never ranked — that is a Decision."""
+    def sig(m: MoleculeType) -> tuple:
+        return tuple((a.resname[:5], a.name[:5]) for a in m.atoms)
+    sigs = {sig(mt): f"{mt.n_atoms} atoms: residue and atom names identical in order to the moleculetype"}
+    for anc_aid, anc, via in _identity_ancestors(res, mt):
+        sigs.setdefault(sig(anc), f"{mt.n_atoms} atoms: residue and atom names identical in order to {anc.name!r} "
+                        f"({res.record(anc_aid).path}), from which {mt.name!r} descends by verified, "
+                        f"identity-preserving {via}")
+    out = _GeometryChoice()
+    types = ligand_atomtypes(res, aid)
+    elements = [element_from_mass(atom_mass(a, types)) for a in mt.atoms]
+    for gid in sorted(res.views):
+        v = res.views[gid]
         if v.n_atoms != mt.n_atoms:
             continue
-        if [(r[:5], n[:5]) for r, n in zip(v.resname, v.atomname)] == sig:
-            return aid, v.coords
-    return None
+        why = sigs.get(tuple((r[:5], n[:5]) for r, n in zip(v.resname, v.atomname)))
+        if why is None or any(np.array_equal(v.coords, c) for _, c, _ in out.options):
+            continue
+        bad = stretched_bonds(elements, mt.bonds, v.coords)
+        if bad:
+            i, j, d = bad[0]
+            out.contradicted[gid] = (f"{res.record(gid).path}: {len(bad)} bond(s) of {mt.name!r} "
+                                     f"({res.record(aid).path}) do not exist in its coordinates, e.g. "
+                                     f"{mt.atoms[i].name}-{mt.atoms[j].name} {d} nm")
+            continue
+        out.options.append((gid, v.coords, why))
+    answer = res.options.decisions.get(decision_id)
+    out.chosen = (out.options[0] if len(out.options) == 1 else
+                  next((o for o in out.options if o[0] == answer), None))
+    return out
 
 
-def _resolve_ligands(res: Resolution) -> None:
-    view, comp, al = res.frontier_view, res.frontier_comp, res.frontier_alignment
-    if view is None or comp is None:
+def _screen_stereochemistry(res: Resolution, sm: SmallMolecule, pose, aid: str, mt: MoleculeType,
+                            choice: _GeometryChoice, decision_id: str) -> None:
+    """Drop geometries with another configuration than the pose; one whose configuration cannot be
+    established is used only when selected explicitly."""
+    if _carries_full_geometry(res.frontier_view, sm, mt):
         return
-    candidates: list[tuple[str, MoleculeType]] = []
+    keep = []
+    for opt in choice.options:
+        rep = _match_candidate(res, sm, pose, aid, mt, opt[1])
+        if rep is not None and rep.stereochemistry == "incompatible":
+            choice.contradicted[opt[0]] = f"{res.record(opt[0]).path}: {rep.stereochemistry_detail}"
+            continue
+        if rep is not None and rep.stereochemistry == "undetermined":
+            choice.undetermined[opt[0]] = f"{res.record(opt[0]).path}: {rep.stereochemistry_detail}"
+        keep.append(opt)
+    choice.options = keep
+    answer = res.options.decisions.get(decision_id)
+    choice.chosen = (keep[0] if len(keep) == 1 and not choice.ambiguous else
+                     next((o for o in keep if o[0] == answer), None))
+
+
+def _carries_full_geometry(view: StructureView, sm: SmallMolecule, mt: MoleculeType) -> bool:
+    return sm.n_atoms == mt.n_atoms and [n[:5] for n in view.atomname[sm.start:sm.end]] == \
+        [a.name[:5] for a in mt.atoms]
+
+
+def _ligand_candidates(res: Resolution) -> list[tuple[str, MoleculeType]]:
+    """Small-molecule parameterizations.  For an explicitly requested ligand only those defined in
+    topology *files* of the project count: an entry of a force-field directory is not a file the
+    ligand operations can bind, and must not shadow an equal definition that is."""
+    out: list[tuple[str, MoleculeType]] = []
     seen_keys: set = set()
     for aid, mt in sorted(res.library, key=lambda x: (x[1].name, x[0])):
         if moleculetype_kind(mt) != "small_molecule":
+            continue
+        if res.options.requested_ligand and aid not in res.topologies:
             continue
         key = (mt.name, equivalence_key(mt))
         if key in seen_keys:
             continue
         seen_keys.add(key)
-        candidates.append((aid, mt))
+        out.append((aid, mt))
+    return out
 
-    topo = res.frontier_topology
+
+def _pose_graph(view: StructureView, sm: SmallMolecule):
+    return graph_from_coordinates(view.atomname[sm.start:sm.end], view.coords[sm.start:sm.end],
+                                  explicit_elements=view.elements[sm.start:sm.end],
+                                  conect=[(i - sm.start, j - sm.start) for i, j in view.conect
+                                          if sm.start <= i < sm.end and sm.start <= j < sm.end] or None)
+
+
+def _match_candidate(res: Resolution, sm: SmallMolecule, pose, aid: str, mt: MoleculeType,
+                     geo: Optional[np.ndarray]) -> Optional[MappingReport]:
+    """None: the heavy composition contradicts — not a candidate."""
+    atomtypes = ligand_atomtypes(res, aid)
+    ref = graph_from_topology([a.name for a in mt.atoms], [atom_mass(a, atomtypes) for a in mt.atoms], mt.bonds, geo)
+    if ref.composition() != pose.composition():
+        return None
+    return match_ligand(ref, pose, ref_name=mt.name, pose_name=sm.resname,
+                        fit_threshold_nm=res.options.fit_threshold_nm,
+                        pose_transfer_threshold_nm=res.options.pose_transfer_threshold_nm,
+                        allow_order_mapping=res.options.allow_order_mapping,
+                        sources=[res.frontier.coordinates, aid])
+
+
+def _strong(rep: MappingReport) -> bool:
+    # identity (tier) and geometry compatibility are separate gates; a high-confidence
+    # mapping whose conformer does not superpose is a decision, never silent acceptance
+    return tier_rank(rep.classification.tier) >= tier_rank(Tier.HIGH) and rep.geometry_compatible is not False
+
+
+def _geometry_decision_id(sm: SmallMolecule) -> str:
+    return f"ligand_geometry:{sm.resname}{sm.resnum}"
+
+
+def _resolve_ligands(res: Resolution) -> None:
+    view, comp = res.frontier_view, res.frontier_comp
+    if view is None or comp is None:
+        return
+    candidates = _ligand_candidates(res)
     for sm in comp.small_molecules:
-        if sm.kind not in ("ligand", "cofactor"):
-            continue
-        lr = LigandResolution(molecule=sm, covered=False)
-        res.ligands.append(lr)
-        block = al.block_for_atom(sm.start) if al else None
-        if block is not None and block.end >= sm.end:
-            lr.covered = True
-            lr.covering_moleculetype = block.moleculetype
-            continue
-        pose = graph_from_coordinates(view.atomname[sm.start:sm.end], view.coords[sm.start:sm.end],
-                                      explicit_elements=view.elements[sm.start:sm.end],
-                                      conect=[(i - sm.start, j - sm.start) for i, j in view.conect
-                                              if sm.start <= i < sm.end and sm.start <= j < sm.end] or None)
-        accepted: list[tuple[str, MoleculeType, MappingReport, str]] = []
-        weaker: list[tuple[str, MoleculeType, MappingReport, str]] = []
-        for aid, mt in candidates:
-            atomtypes = topo.atomtypes if topo is not None else {}
-            atomtypes = {**atomtypes, **res.topologies[aid].atomtypes} if aid in res.topologies else atomtypes
-            geo = _geometry_for(res, mt)
-            ref = graph_from_topology([a.name for a in mt.atoms], [atom_mass(a, atomtypes) for a in mt.atoms],
-                                      mt.bonds, geo[1] if geo else None)
-            if ref.composition() != pose.composition():
-                continue                       # decisive contradiction — not a candidate
-            rep = match_ligand(ref, pose, ref_name=mt.name, pose_name=sm.resname,
-                               fit_threshold_nm=res.options.fit_threshold_nm,
-                               pose_transfer_threshold_nm=res.options.pose_transfer_threshold_nm,
-                               allow_order_mapping=res.options.allow_order_mapping,
-                               sources=[res.frontier.coordinates, aid])
-            rid = f"ligand:{sm.resname}{sm.resnum}->{mt.name}@{aid}"
-            lr.reports[rid] = rep
-            details = rep.to_dict()
-            details.update({"pose": {"resname": sm.resname, "resnum": sm.resnum,
-                                     "atom_range": [sm.start + 1, sm.end],
-                                     "coordinates": res.frontier.coordinates},
-                            "parameterization": {"moleculetype": mt.name, "artifact": aid,
-                                                 "atoms": mt.n_atoms,
-                                                 "geometry_artifact": geo[0] if geo else None}})
-            res.relationships.append(Relationship(
-                id=rid, kind="ligand_pose_parameterization", subject=f"{sm.resname} {sm.resnum}",
-                object=f"{mt.name} ({res.record(aid).path})", classification=rep.classification,
-                details=details))
-            if geo:
-                gid = f"geometry:{mt.name}@{aid}<-{geo[0]}"
-                if not any(r.id == gid for r in res.relationships):
-                    res.relationships.append(Relationship(
-                        id=gid, kind="parameterization_geometry", subject=res.record(geo[0]).path,
-                        object=f"{mt.name} ({res.record(aid).path})",
-                        classification=Classification.from_evidence("same_molecule", [Evidence(
-                            kind="atom_sequence", detail=f"{mt.n_atoms} atoms: residue and atom names "
-                            "identical in order to the moleculetype", strength=Strength.DECISIVE,
-                            sources=[geo[0], aid])])))
-            # identity (tier) and geometry compatibility are separate gates; a high-confidence
-            # mapping whose conformer does not superpose is a decision, never silent acceptance
-            geometry_ok = rep.geometry_compatible is not False
-            if tier_rank(rep.classification.tier) >= tier_rank(Tier.HIGH) and geometry_ok:
-                accepted.append((aid, mt, rep, rid))
-            elif rep.mapping or tier_rank(rep.classification.tier) >= tier_rank(Tier.LOW):
-                weaker.append((aid, mt, rep, rid))
+        if sm.kind in ("ligand", "cofactor"):
+            res.ligands.append(_resolve_ligand(res, sm, candidates))
+    if res.options.requested_ligand:
+        _resolve_requested_ligand(res, candidates)
 
-        did = f"ligand_parameterization:{sm.resname}{sm.resnum}"
-        if len(accepted) > 1 and len({equivalence_key(mt) for _, mt, _, _ in accepted}) > 1:
-            accepted = _component_lineage(res, accepted)
-        if len(accepted) == 1:
-            aid, mt, _, rid = accepted[0]
+
+def _resolve_ligand(res: Resolution, sm: SmallMolecule, candidates: list[tuple[str, MoleculeType]]) -> LigandResolution:
+    view, al = res.frontier_view, res.frontier_alignment
+    lr = LigandResolution(molecule=sm, covered=False)
+    block = al.block_for_atom(sm.start) if al else None
+    if block is not None and block.end >= sm.end:
+        lr.covered = True
+        lr.covering_moleculetype = block.moleculetype
+        return lr
+    pose = _pose_graph(view, sm)
+    gdid = _geometry_decision_id(sm)
+    geometries: dict[str, _GeometryChoice] = {}
+    accepted: list[tuple[str, MoleculeType, MappingReport, str]] = []
+    weaker: list[tuple[str, MoleculeType, MappingReport, str]] = []
+    for aid, mt in candidates:
+        choice = _geometry_for(res, aid, mt, gdid)
+        _screen_stereochemistry(res, sm, pose, aid, mt, choice, gdid)
+        geo = choice.chosen
+        rep = _match_candidate(res, sm, pose, aid, mt, geo[1] if geo else None)
+        if rep is None:
+            continue                               # decisive contradiction — not a candidate
+        rid = f"ligand:{sm.resname}{sm.resnum}->{mt.name}@{aid}"
+        geometries[rid] = choice
+        lr.reports[rid] = rep
+        details = rep.to_dict()
+        details.update({"pose": {"resname": sm.resname, "resnum": sm.resnum,
+                                 "atom_range": [sm.start + 1, sm.end],
+                                 "coordinates": res.frontier.coordinates},
+                        "parameterization": {"moleculetype": mt.name, "artifact": aid,
+                                             "atoms": mt.n_atoms,
+                                             "geometry_artifact": geo[0] if geo else None}})
+        if choice.contradicted:
+            details["parameterization"]["contradicted_geometries"] = dict(sorted(choice.contradicted.items()))
+        if choice.ambiguous:
+            details["parameterization"]["geometry_candidates"] = [o[0] for o in choice.options]
+        res.relationships.append(Relationship(
+            id=rid, kind="ligand_pose_parameterization", subject=f"{sm.resname} {sm.resnum}",
+            object=f"{mt.name} ({res.record(aid).path})", classification=rep.classification,
+            details=details))
+        if geo:
+            gid = f"geometry:{mt.name}@{aid}<-{geo[0]}"
+            if not any(r.id == gid for r in res.relationships):
+                res.relationships.append(Relationship(
+                    id=gid, kind="parameterization_geometry", subject=res.record(geo[0]).path,
+                    object=f"{mt.name} ({res.record(aid).path})",
+                    classification=Classification.from_evidence("same_molecule", [Evidence(
+                        kind="atom_sequence", detail=geo[2], strength=Strength.DECISIVE,
+                        sources=[geo[0], aid])])))
+        # a complete frontier residue needs no geometry file, so an unusable one is irrelevant to it
+        if _strong(rep) and (not choice.unusable or _carries_full_geometry(view, sm, mt)):
+            accepted.append((aid, mt, rep, rid))
+        elif rep.mapping or tier_rank(rep.classification.tier) >= tier_rank(Tier.LOW):
+            weaker.append((aid, mt, rep, rid))
+
+    did = f"ligand_parameterization:{sm.resname}{sm.resnum}"
+    if len(accepted) > 1 and len({equivalence_key(mt) for _, mt, _, _ in accepted}) > 1:
+        accepted = _component_lineage(res, accepted)
+    if len(accepted) == 1:
+        aid, mt, _, rid = accepted[0]
+        lr.accepted, lr.accepted_moleculetype, lr.accepted_artifact = rid, mt, aid
+    elif len(accepted) > 1:
+        keys = {equivalence_key(mt) for _, mt, _, _ in accepted}
+        if len(keys) == 1:
+            aid, mt, _, rid = sorted(accepted, key=lambda x: x[3])[0]
             lr.accepted, lr.accepted_moleculetype, lr.accepted_artifact = rid, mt, aid
-        elif len(accepted) > 1:
-            keys = {equivalence_key(mt) for _, mt, _, _ in accepted}
-            if len(keys) == 1:
-                aid, mt, _, rid = sorted(accepted, key=lambda x: x[3])[0]
-                lr.accepted, lr.accepted_moleculetype, lr.accepted_artifact = rid, mt, aid
-            else:
-                _ligand_decision(res, lr, did, accepted, "Several parameterizations match this pose "
-                                 "with high confidence but carry different parameters.")
-        elif weaker:
-            _ligand_decision(res, lr, did, weaker, "A parameterization is compatible with this pose "
-                             "only at reduced confidence (no high-confidence mapping).")
+        else:
+            _ligand_decision(res, lr, did, accepted, "Several parameterizations match this pose "
+                             "with high confidence but carry different parameters.")
+    elif weaker:
+        _ligand_decision(res, lr, did, weaker, "A parameterization is compatible with this pose "
+                         "only at reduced confidence (no high-confidence mapping)."
+                         + "".join(f"  Unusable geometry: {why}." for rid in lr.reports
+                                   for why in geometries[rid].contradicted.values()))
+    _geometry_decision(res, lr, gdid, geometries)
+    return lr
+
+
+def _geometry_decision(res: Resolution, lr: LigandResolution, did: str, geometries: dict[str, _GeometryChoice]) -> None:
+    """Several distinct geometries carry the atom sequence of the *accepted* parameterization and one
+    of them has to be placed (nothing is asked while the parameterization itself is undecided or
+    rejected, nor when the frontier already holds the complete ligand)."""
+    g = geometries.get(lr.accepted) if lr.accepted else None
+    if g is None or not g.ambiguous or _carries_full_geometry(res.frontier_view, lr.molecule, lr.accepted_moleculetype):
+        return
+    options = {aid: why for aid, _, why in g.options}
+    dec = Decision(id=did, question=f"Which parameterized geometry belongs to ligand {lr.molecule.resname} "
+                   f"{lr.molecule.resnum}?",
+                   context=("Several coordinate files carry the atom sequence of the parameterization but hold "
+                            "different coordinates." if len(options) > 1 else
+                            "The only geometry may be the wrong stereoisomer; confirm it or provide another.")
+                   + "".join(f"  Stereochemistry not established: {w}." for w in g.undetermined.values()),
+                   options=[DecisionOption(key=aid, label=res.record(aid).path, evidence=[Evidence(
+                       kind="atom_sequence", detail=why, strength=Strength.MODERATE, sources=[aid])])
+                       for aid, why in sorted(options.items(), key=lambda kv: res.record(kv[0]).path)])
+    chosen = res.options.decisions.get(did)
+    if chosen in options:
+        dec.resolved_key, dec.resolved_by = chosen, "user"
+    res.decisions.append(dec)
+
+
+def _resolve_requested_ligand(res: Resolution, candidates: list[tuple[str, MoleculeType]]) -> None:
+    """The ligand the target names must be identified: the heavy-atom threshold never excludes it,
+    and missing or ambiguous evidence is a blocking input error — never a silent "no ligand".
+
+    Evidence, strongest first: a non-polymer residue with that name; a residue covered by, or
+    mapping with high confidence to, a moleculetype of that name; one mapping with high
+    confidence to a generic parameterization (which the target names)."""
+    name = res.options.requested_ligand
+    view, comp, al = res.frontier_view, res.frontier_comp, res.frontier_alignment
+    field_ = "target.ligand.moleculetype_name"
+
+    def label(sm: SmallMolecule) -> str:
+        return f"{sm.resname} {sm.resnum} ({sm.heavy_atoms} heavy atoms)"
+    by_resname, named, generic = [], [], []                      # SmallMolecule
+    for lr in res.ligands:
+        mts = {lr.covering_moleculetype, lr.accepted_moleculetype.name if lr.accepted_moleculetype else None}
+        if lr.molecule.resname == name[:5]:
+            by_resname.append(lr.molecule)
+        elif name in mts:
+            named.append(lr.molecule)
+        elif any(m is not None and generic_name(m) for m in mts):
+            generic.append(lr.molecule)
+    if not by_resname:
+        for sm in comp.small_molecules:
+            if sm.kind != "other":
+                continue
+            block = al.block_for_atom(sm.start) if al else None
+            if block is not None and block.end >= sm.end:
+                if block.moleculetype == name:
+                    named.append(sm)
+                elif generic_name(block.moleculetype):
+                    generic.append(sm)
+                continue
+            pose, gdid = _pose_graph(view, sm), _geometry_decision_id(sm)
+            hits = set()
+            for aid, mt in candidates:
+                if mt.name != name and not generic_name(mt.name):
+                    continue
+                choice = _geometry_for(res, aid, mt, gdid)
+                _screen_stereochemistry(res, sm, pose, aid, mt, choice, gdid)
+                rep = _match_candidate(res, sm, pose, aid, mt, choice.chosen[1] if choice.chosen else None)
+                if rep is not None and _strong(rep) and not choice.unusable:
+                    hits.add(mt.name)
+            if name in hits:
+                named.append(sm)
+            elif hits:
+                generic.append(sm)
+    pool = by_resname or named or generic
+    if not pool:
+        open_ = {d.id for d in res.decisions if d.resolved_key is None}
+        if any(lr.decision in open_ for lr in res.ligands):      # which parameterization it is, is being asked
+            return
+        where = res.record(res.frontier.coordinates).path
+        head = f"requested ligand {name!r} ({field_})"
+        cls = next((c for c, names in comp.resnames_by_class.items()
+                    if name[:5] in names and c not in ("other", "cofactor")), None)
+        params = ", ".join(sorted({f"{mt.name} ({res.record(aid).path})" for aid, mt in candidates})) or "none"
+        resolved = {id(lr.molecule): lr.covering_moleculetype or lr.accepted_moleculetype.name
+                    for lr in res.ligands if lr.covered or lr.accepted_moleculetype is not None}
+        for sm in comp.small_molecules:
+            block = al.block_for_atom(sm.start) if al else None
+            if block is not None and block.end >= sm.end:
+                resolved.setdefault(id(sm), block.moleculetype)
+        unresolved = [sm for sm in comp.small_molecules if id(sm) not in resolved]
+        if cls or name[:5] in view.resname:
+            why = (f"its residue name is present in {where} but classified as {cls}" if cls else
+                   f"its residue name is present in {where} but embedded in a polymer sequence")
+            msg = f"{head} cannot be identified: {why}; rename the ligand residue"
+        elif unresolved:
+            msg = (f"{head} has no matching topology: no parameterization named {name!r} or generically matches the "
+                   f"residue(s) {', '.join(label(sm) for sm in unresolved)} of {where} (available: {params}); provide "
+                   f"the ligand topology and geometry" + _near_misses(res, unresolved, candidates))
+        elif resolved:
+            msg = (f"{head} does not match the system: the non-polymer residue(s) of {where} are "
+                   + ", ".join(f"{label(sm)} = {resolved[id(sm)]}" for sm in comp.small_molecules)
+                   + f"; correct or remove {field_}, or provide coordinates containing {name!r}")
+        else:
+            msg = (f"{head} has no coordinates: {where} holds no non-polymer residue (topologies available: {params}); "
+                   f"provide coordinates with the ligand pose, or remove {field_}")
+        res.input_errors.append(msg)
+        return
+    covered = {id(lr.molecule) for lr in res.ligands if lr.covered}
+    pending = [sm for sm in pool if id(sm) not in covered
+               and not (al and (b := al.block_for_atom(sm.start)) is not None and b.end >= sm.end)]
+    if len(pending) > 1 and any(sm.heavy_atoms < LIGAND_MIN_HEAVY_ATOMS for sm in pending):
+        res.input_errors.append(
+            f"requested ligand {name!r} ({field_}) is ambiguous: {', '.join(label(sm) for sm in pending)} match it; "
+            f"give the intended residue the unique name {name[:5]!r}, or provide a topology covering the others")
+        return
+    for sm in pool:
+        if sm.kind == "other":
+            sm.kind = ComponentType.LIGAND
+            res.ligands.append(_resolve_ligand(res, sm, candidates))
+    res.ligands.sort(key=lambda lr: lr.molecule.start)
+    comp.level = assembly_level(comp)
+    res.record(res.frontier.coordinates).summary.update(comp.to_dict())
+    for lr in res.ligands:
+        if not any(lr.molecule is sm for sm in pending) or lr.covered:
+            continue
+        who = f"requested ligand {name!r}: residue {label(lr.molecule)}"
+        if not lr.accepted and not lr.decision:
+            library = [f"{mt.name} ({Path(mt.source).name} in {res.record(aid).path})" for aid, mt in res.library
+                       if aid in res.forcefields and mt.name == name]
+            res.input_errors.append(
+                f"{who} has no compatible parameterization; provide a topology file whose heavy-atom graph matches the "
+                "pose, with its parameterized coordinates" + (
+                    f" (the force-field library defines {', '.join(sorted(set(library)))}, but a ligand pose needs a "
+                    "topology file in the project directory)" if library else "")
+                + _near_misses(res, [lr.molecule], candidates))
+        elif lr.accepted and res.decision(_geometry_decision_id(lr.molecule)) is None and not _carries_full_geometry(
+                view, lr.molecule, lr.accepted_moleculetype):
+            rel = next(r for r in res.relationships if r.id == lr.accepted)
+            if rel.details["parameterization"]["geometry_artifact"] is None:
+                mt = lr.accepted_moleculetype
+                res.input_errors.append(
+                    f"{who} maps to {mt.name} ({res.record(lr.accepted_artifact).path}) but no usable coordinate file carries "
+                    f"its {mt.n_atoms}-atom sequence (residue and atom names); provide the parameterized geometry")
+
+
+def _near_misses(res: Resolution, molecules: list[SmallMolecule], candidates: list[tuple[str, MoleculeType]]) -> str:
+    """Why parameterizations of these residues could not be used, when that is known."""
+    notes: list[str] = []
+    for aid, mt in candidates:
+        types = _unresolved_masses(res, aid, mt)
+        if types:
+            ff = ("no project force field" if not res.forcefields else
+                  ", ".join(sorted(res.record(f).path for f in res.forcefields)))
+            notes.append(f"{mt.name} ({res.record(aid).path}): mass unresolved for atom type(s) {types[:6]} — neither "
+                         f"[ atoms ], its own [ atomtypes ] nor the system's define it (force field: {ff})")
+        notes += [w for sm in molecules for w in _geometry_for(res, aid, mt, _geometry_decision_id(sm))
+                  .contradicted.values() if w not in notes]
+    return "".join(f"; {n}" for n in notes)
 
 
 def _component_lineage(res: Resolution, cands: list) -> list:
