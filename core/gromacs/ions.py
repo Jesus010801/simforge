@@ -169,14 +169,24 @@ def add_ions(input_gro: Path, topology_in: Path, output_gro: Path, topology_out:
         name="grompp_warning_policy", passed=bool(policy.passed),
         detail=f"maxwarn {policy.maxwarn_used}; expected {policy.expected}; observed "
                f"{[w.category for w in policy.observed]}; unexpected {[w.category for w in policy.unexpected]}"))
+    failed_msg = f"gmx grompp failed (-maxwarn {policy.maxwarn_used}): {inv1.error_summary}"
+    policy_msg = ("grompp warnings do not match the policy: unexpected "
+                  f"{[w.text[:120] for w in policy.unexpected]}; expected {policy.expected}")
+    if not r1.ok and not policy.unexpected:
+        # grompp stopped on a fatal error before (or without) any unexpected warning: that error
+        # is the diagnosis; the unmet warning expectation is only its consequence
+        res.status = OpStatus.FAILED
+        res.warnings.append(failed_msg)
+        if not policy.passed:
+            res.warnings.append(policy_msg)
+        return res
     if not policy.passed:
         res.status = OpStatus.FAILED
-        res.warnings.append("grompp warnings do not match the policy: unexpected "
-                            f"{[w.text[:120] for w in policy.unexpected]}; expected {policy.expected}")
+        res.warnings.append(policy_msg)
         return res
     if not r1.ok:
         res.status = OpStatus.FAILED
-        res.warnings.append(f"gmx grompp failed (-maxwarn {policy.maxwarn_used}): {inv1.error_summary}")
+        res.warnings.append(failed_msg)
         return res
     r2, inv2 = run_staged(args_i, st, gmx=gmx, stdin=stdin)
     res.invocations = [inv1, inv2]
