@@ -4,6 +4,9 @@
       master: the dry-run reported a ready plan while execution stopped, after generating the
       protein topology, on the one-relationship boundary.  The plan now reports that boundary,
       with the message execution stops on.
+* R2  two ligands whose ITPs both define [ atomtypes ], no protein, no master: the composed master
+      included both verbatim ([ atomtypes ] after a [ moleculetype ]).  The master is now valid
+      (merged atomtypes, derived component copies).
 
 The ligands are synthetic (toluene and a united-atom C7 chain, inline atomtypes): no untracked inputs.
 """
@@ -14,10 +17,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from core.assembly.adapters.topology import clear_cache, parse_topology
 from core.assembly.operations import multi_ligand_message
 from core.assembly.pipeline import AssembleOptions, reason
 from core.assembly_execution.executor import ExecuteOptions, execute
 from core.assembly_execution.models import StopReason
+from core.provenance import gromacs_data_prefix
 from tests.assembly import _toy
 from tests.assembly_execution.test_structural_components_amber import EM_MDP, IONS_MDP, needs_amber, target
 from tests.gromacs._helpers import requires_gmx
@@ -71,6 +76,15 @@ def r1_project(tmp_path: Path) -> Path:
     return root
 
 
+def r2_project(tmp_path: Path, *, shared: bool = True) -> Path:
+    """Two ligands only (.gro), both ITPs with inline [ atomtypes ]."""
+    root = tmp_path / "r2"
+    root.mkdir()
+    _toy.write_gro(root / "ligands.gro", _segs([(1.5, 2.0, 2.0), (2.8, 2.0, 2.0)]), box=(4.5, 4.0, 4.0))
+    _ligand_files(root, shared=shared)
+    return root
+
+
 def test_r1_dry_run_reports_the_boundary_execution_stops_on(tmp_path):
     root = r1_project(tmp_path)
     m = reason(root, AssembleOptions(target=target())).manifest
@@ -81,3 +95,21 @@ def test_r1_dry_run_reports_the_boundary_execution_stops_on(tmp_path):
     r = execute(root, ExecuteOptions(assemble=AssembleOptions(target=target())))
     assert r.stop_reason == StopReason.UNSUPPORTED_OPERATION and r.message == expected
     assert [it.operation for it in r.iterations if it.outcome is not None][0] == "GENERATE_PROTEIN_TOPOLOGY"
+
+
+def test_r2_two_ligands_with_inline_atomtypes_compose_a_valid_master(tmp_path):
+    root = r2_project(tmp_path)
+    before = {f: (root / f).read_bytes() for f in ("TOL_GMX.itp", "HEP_GMX.itp")}
+    r = execute(root, ExecuteOptions(assemble=AssembleOptions(target=target(protein_topology=None))))
+    assert r.stop_reason == StopReason.CONVERGED, (r.message, r.failure)
+    ops = [it.operation for it in r.iterations if it.outcome is not None]
+    assert ops[0] == "ASSEMBLE_TOPOLOGY" and ops[-1] == "GROMPP_PREFLIGHT"     # final grompp, expected_warnings []
+    assert {f: (root / f).read_bytes() for f in before} == before
+    it = next(it for it in r.iterations if it.operation == "ASSEMBLE_TOPOLOGY")
+    hoisted = it.outcome.result["atomtypes_hoisted_from"]
+    assert sorted(hoisted) == ["../../../HEP_GMX.itp", "../../../TOL_GMX.itp"]
+    master = next(Path(root / o["path"]) for o in it.outcome.outputs if o["role"] == "output_topology")
+    clear_cache()
+    top = parse_topology(master, project_root=master.parent, data_dir=gromacs_data_prefix())
+    assert top.molecules[:2] == [("TOL", 1), ("HEP", 1)] and not top.atomtype_redefinitions
+    assert master.read_text().count(" L_opls_800 ") == 1                       # shared row merged once
