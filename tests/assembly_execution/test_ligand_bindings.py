@@ -200,6 +200,20 @@ def test_multiple_pending_ligands_are_unsupported_not_first_wins(tmp_path):
     assert r.operations_executed == 0 and user_files(root) == before
 
 
+def test_dry_run_reports_the_multi_ligand_boundary_execution_stops_on(tmp_path):
+    """1U72 R1: the plan names the same unsupported-operation boundary, with the same message."""
+    from core.assembly.pipeline import reason
+    root = tmp_path / "two"
+    _toy.build(root, ligand="pose")
+    segs = _toy.protein_segs() + _toy.lipid_segs() + [_toy.ligand_pose_seg(),
+                                                      _toy.ligand_pose_seg(center=(4.5, 2.0, 4.0), rot_seed=3)]
+    _toy.write_gro(root / "system.gro", segs, box=(6.0, 6.0, 12.0))
+    plan = reason(root, AssembleOptions(target=AssemblyTarget.model_validate(TARGET))).manifest.plan
+    r = run(root)
+    assert plan.status == "unsupported" and plan.unsupported == [r.message]
+    assert r.stop_reason == StopReason.UNSUPPORTED_OPERATION
+
+
 def test_partial_inconsistent_ligand_state_stops(tmp_path):
     """The ligand atomtypes are defined in no file attributable to it: no guessing."""
     root = tmp_path / "partial"

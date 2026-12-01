@@ -106,3 +106,27 @@ def by_name(name: str) -> OperationSpec:
         if op.name == name:
             return op
     raise KeyError(name)
+
+
+# ── relationship scope (S5c) ─────────────────────────────────────────────────
+# The ligand bindings act on exactly one pose <-> parameterization relationship at a time.
+# The planner predicts that boundary from the same rule so a dry-run reports what execution
+# will report; the bindings raise the identical message.
+
+#: planned operation -> the binding operation that enforces the one-relationship scope
+RELATIONSHIP_SCOPED: dict[str, str] = {
+    "NORMALIZE_LIGAND_PARAMETERIZATION": "NORMALIZE_LIGAND_PARAMETERIZATION",
+    "RESOLVE_ATOMTYPE_NAMESPACE": "NORMALIZE_LIGAND_PARAMETERIZATION",
+    "TRANSFER_LIGAND_POSE": "REPLACE_LIGAND_COORDINATES",
+    "REPLACE_LIGAND_COORDINATES": "REPLACE_LIGAND_COORDINATES",
+}
+#: operations that make a newly generated component topology the system master: a ligand that
+#: no master covers (coverage only inferred from its own definition) is pending afterwards
+MASTER_FROM_COMPONENT = ("GENERATE_PROTEIN_TOPOLOGY", "GENERATE_MEMBRANE_TOPOLOGY")
+MULTI_LIGAND = ("relationship-scoped operations are not supported yet: S5c executes exactly one ligand/cofactor "
+                "relationship at a time")
+
+
+def multi_ligand_message(operation: str, pending: list[str]) -> str:
+    """The stop message for ``operation`` when ``pending`` (``"<resname> <resnum>"``) need preparation."""
+    return f"{operation}: {len(pending)} small molecules need preparation {pending}; {MULTI_LIGAND}"

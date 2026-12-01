@@ -24,6 +24,7 @@ from typing import Union
 
 from core.assembly.adapters.topology import atom_mass
 from core.assembly.classify import generic_name
+from core.assembly.operations import MULTI_LIGAND, multi_ligand_message  # noqa: F401  (re-exported)
 from core.assembly.resolve import ligand_atomtypes
 from core.assembly.target import AssemblyTarget
 from core.assembly_execution.bindings import (
@@ -34,8 +35,6 @@ from core.assembly_execution.real_bindings import _decide, _outcome
 from core.assembly_execution.workspace import call_key
 from core.provenance import sha256_file
 
-MULTI_LIGAND = ("relationship-scoped operations are not supported yet: S5c executes exactly one ligand/cofactor "
-                "relationship at a time")
 
 
 def _target(ctx: ExecutionContext) -> AssemblyTarget:
@@ -53,8 +52,7 @@ def _one_pending(ctx: ExecutionContext, op: str):
         return Stop(StopReason.BLOCKED, f"{op}: no small molecule awaits preparation")
     if len(pend) > 1:
         names = [f"{lr.molecule.resname} {lr.molecule.resnum}" for lr in pend]
-        return Stop(StopReason.UNSUPPORTED_OPERATION, f"{op}: {len(pend)} small molecules need preparation "
-                    f"{names}; {MULTI_LIGAND}")
+        return Stop(StopReason.UNSUPPORTED_OPERATION, multi_ligand_message(op, names))
     return pend[0]
 
 

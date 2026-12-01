@@ -203,6 +203,12 @@ class LigandState(BaseModel):
     topology_covered: bool
     parameterization: Optional[str] = None    # relationship id
     parameterization_molecule: Optional[str] = None
+    #: what covers the ligand: "master" (the frontier's master topology), "inferred" (no master
+    #: topology; coverage inferred from the ligand's own definition) or "none"
+    topology_coverage: str = "none"
+    #: inferred coverage only: integrating the covering definition into a master still needs a
+    #: relationship-scoped preparation (inline [ atomtypes ] or a generic moleculetype name)
+    preparation_required: bool = False
 
 
 class FrontierChoice(BaseModel):
@@ -264,12 +270,15 @@ class SkippedOperation(BaseModel):
 
 class AssemblyPlan(BaseModel):
     target: str = "simulation_ready"
-    status: str                               # ready | blocked | decision_required | nothing_to_do
+    status: str                               # ready | unsupported | blocked | decision_required | nothing_to_do
     operations: list[PlannedOperation] = Field(default_factory=list)
     skipped: list[SkippedOperation] = Field(default_factory=list)
     unmet: list[str] = Field(default_factory=list)
     blocking_reasons: list[str] = Field(default_factory=list)
     predicted_final_facets: dict[str, str] = Field(default_factory=dict)
+    #: execution boundaries the plan will reach (the binding's unsupported_operation message);
+    #: status "unsupported": the operations before the boundary are executable, it is not
+    unsupported: list[str] = Field(default_factory=list)
     mermaid: str = ""
     #: semantic fingerprint of the MolecularState this plan was derived from; an
     #: executor may act on the plan only while the observed state still has it
