@@ -244,6 +244,7 @@ class GenerateProteinTopologyBinding(Binding):
         out = _outcome(ctx, res)
         chains = ", ".join(f"{c.chain}:{c.moleculetype}({c.start_terminus}/{c.end_terminus})" for c in res.chains)
         out.message = (f"{res.forcefield} [{call.data['forcefield_evidence']}]; {call.data['mode']}; chains {chains}; "
+                       f"termini from {res.termini_source}; "
                        f"histidines {res.histidines}; disulfides {res.disulfides}; net charge {res.net_charge_e}; "
                        + out.message).strip("; ")
         return out

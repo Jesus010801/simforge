@@ -273,6 +273,9 @@ class ProteinTopologyResult(OperationResult):
     hydrogens_out: Optional[int] = None
     heavy_atoms: Optional[int] = None
     remainder_atoms: int = 0
+    #: termini source: "termini_database" (.tdb menu, answered via -ter) or "terminal_blocks"
+    #: (.r2b N-/C-terminal building blocks; pdb2gmx asks and echoes nothing, verified from atoms)
+    termini_source: Optional[str] = None
     net_charge_e: Optional[float] = None
     stdin: str = ""                                                  # the exact, precomputed dialogue
     echo: list[str] = Field(default_factory=list)                    # GROMACS decision lines, verbatim

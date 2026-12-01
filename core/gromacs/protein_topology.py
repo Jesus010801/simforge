@@ -35,8 +35,16 @@ Initial limitations (explicit, never silent):
 * integrating generated protein components into an existing system master (component mode) is
   left to ASSEMBLE_TOPOLOGY, which does not implement it yet and stops explicitly.
 
-A contiguous non-protein remainder after the protein (e.g. a ligand pose) is not
-passed to pdb2gmx; it is appended unchanged to the generated coordinates.
+A contiguous non-protein remainder after the protein (e.g. a ligand pose, a structural ion) is
+not passed to pdb2gmx; it is appended unchanged to the generated coordinates.  A residue is never
+protein when its canonical class is ion or water, even if the force field's amino-acid database
+defines a building block for it (AMBER's aminoacids.rtp defines CA, NA, CL, HOH, ...).
+
+Termini come either from the force field's termini database (``.tdb`` menu, answered through
+``-ter``) or — when the database defines no entry, as in AMBER — from the terminal residue
+building blocks of the ``.r2b`` table (NALA/CALA...): pdb2gmx then asks and echoes nothing, so
+the request is checked against the terminal blocks' charges and the realised termini are
+verified from the generated atoms.
 
 Coordinate tolerance: PDB stores 0.001 A (1e-4 nm), GRO 0.001 nm; one rounding
 each side -> ``COORD_TOL_NM = 0.0006`` nm.
@@ -280,6 +288,17 @@ def request_violations(plan: ProteinPlan, req: ProteinTopologyRequest) -> list[V
         pass                                    # nothing to preserve: pdb2gmx builds them either way
     for ch in plan.chains:
         first, last = plan.structure.residues[ch.residues[0]], plan.structure.residues[ch.residues[-1]]
+        if ff.terminal_blocks:
+            for kind, r in (("start", first), ("end", last)):
+                choice, menu = _terminus_choice(plan, req, ch, kind)
+                if choice is None:
+                    V.append(Violation(field="termini" if req.termini != "explicit" else "terminus_choices",
+                                       message=f"chain {ch.label} {kind} {r.resname}: {ff.name} defines termini by "
+                                       f"terminal building blocks {menu} (charge change "
+                                       f"{ff.terminal_charge_delta(r.resname, kind)}); no {req.termini} terminus "
+                                       + (f"{(req.terminus_choices.get(ch.label) or [None, None])[0 if kind == 'start' else 1]!r}"
+                                          if req.termini == "explicit" else "") + " is available"))
+            continue
         for kind, r in (("start", first), ("end", last)):
             menu = ff.terminus_menu(r.resname, kind)
             if req.termini == "neutral" and _neutral(menu, kind) is None:
@@ -305,11 +324,24 @@ def _neutral(menu: list[str], kind: str) -> Optional[str]:
     return ok[0] if len(ok) == 1 else None
 
 
-def _terminus_choice(plan: ProteinPlan, req: ProteinTopologyRequest, ch: PI.Chain, kind: str) -> tuple[str, list[str]]:
+def _terminus_choice(plan: ProteinPlan, req: ProteinTopologyRequest, ch: PI.Chain, kind: str) -> tuple[Optional[str], list[str]]:
     r = plan.structure.residues[ch.residues[0 if kind == "start" else -1]]
-    menu = plan.ff.terminus_menu(r.resname, kind)
+    ff = plan.ff
+    if ff.terminal_blocks:
+        # the terminus IS the terminal building block: the request selects nothing, it is checked
+        name = req.histidine_states.get(r.key, r.resname) if req.histidines == "explicit" else r.resname
+        block = ff.terminal_block(name, kind)
+        delta = ff.terminal_charge_delta(name, kind)
+        menu = [block] if block else ["None"]
+        if req.termini == "charged":
+            return (block if delta == (1.0 if kind == "start" else -1.0) else None), menu
+        if req.termini == "neutral":
+            return (block if delta == 0.0 else None), menu
+        want = (req.terminus_choices.get(ch.label) or (None, None))[0 if kind == "start" else 1]
+        return (want if want == menu[0] else None), menu
+    menu = ff.terminus_menu(r.resname, kind)
     if req.termini == "charged":
-        return next(m for m in menu if _charged(m, kind)), menu
+        return next((m for m in menu if _charged(m, kind)), None), menu
     if req.termini == "neutral":
         return _neutral(menu, kind), menu
     return req.terminus_choices[ch.label][0 if kind == "start" else 1], menu
@@ -404,8 +436,9 @@ def generate_protein_topology(structure_pdb: Path, request: ProteinTopologyReque
     args += [f"-{t.lower()}" for t in TITRATABLE_MENU if t in flags]
     if request.disulfides in ("none", "explicit") and same:
         args.append("-ss")
-    if request.termini != "charged":
+    if request.termini != "charged" and not plan.ff.terminal_blocks:
         args.append("-ter")
+    res.termini_source = "terminal_blocks" if plan.ff.terminal_blocks else "termini_database"
     res.stdin = "".join(a + "\n" for a in answers)
     data = gromacs_data_prefix()
     if data is None or ffd.parent.resolve() != Path(data).resolve():
@@ -541,7 +574,7 @@ def _dialogue(plan: ProteinPlan, req, same) -> tuple[list[str], list[tuple], lis
         for kind in ("start", "end"):
             choice, menu = _terminus_choice(plan, req, ch, kind)
             expected_termini.append((ch.label, kind, choice))
-            if req.termini != "charged":
+            if req.termini != "charged" and not ff.terminal_blocks:
                 answers.append(str(menu.index(choice)))
                 prompts.append(("terminus", kind, plan.out_num[ch.residues[0 if kind == "start" else -1]]))
     return answers, prompts, expected_termini
@@ -581,11 +614,23 @@ def _check_echo(res, output: str, plan: ProteinPlan, req, expected_termini, prom
     got_t = [(k, n) for k, n in zip(["start", "end"] * len(plan.chains),
                                     [x[2] for pair in zip(starts, ends) for x in pair])]
     want_t = [(kind, name) for _, kind, name in expected_termini]
-    ok_t = len(starts) == len(ends) == len(plan.chains) and got_t == want_t
-    Ck(Check(name="termini_as_requested", passed=ok_t, detail=f"requested {want_t}; GROMACS {got_t}"))
-    for ch, s_, e in zip(plan.chains, starts, ends):
-        res.chains.append(ProteinChainRecord(chain=ch.label, residues=len(ch.residues), start_terminus=s_[2],
-                                             end_terminus=e[2]))
+    if plan.ff.terminal_blocks:
+        # no terminus echo exists: the realised termini are verified from the generated atoms
+        # (``terminal_blocks_realised`` in the postconditions); the echo must stay silent
+        Ck(Check(name="no_terminus_echo", passed=not starts and not ends,
+                 detail="terminal-block force field: pdb2gmx reports no terminus selection",
+                 values={"start": starts, "end": ends}))
+        for ch in plan.chains:
+            s_ = next(n for c, k, n in expected_termini if c == ch.label and k == "start")
+            e_ = next(n for c, k, n in expected_termini if c == ch.label and k == "end")
+            res.chains.append(ProteinChainRecord(chain=ch.label, residues=len(ch.residues), start_terminus=s_,
+                                                 end_terminus=e_))
+    else:
+        ok_t = len(starts) == len(ends) == len(plan.chains) and got_t == want_t
+        Ck(Check(name="termini_as_requested", passed=ok_t, detail=f"requested {want_t}; GROMACS {got_t}"))
+        for ch, s_, e in zip(plan.chains, starts, ends):
+            res.chains.append(ProteinChainRecord(chain=ch.label, residues=len(ch.residues), start_terminus=s_[2],
+                                                 end_terminus=e[2]))
     if req.disulfides == "geometric":                    # GROMACS linked on its own rule: it must equal ours
         want = Counter(frozenset((plan.num(a), plan.num(b))) for a, b, _, _ in same)
         got = Counter(frozenset((int(l[1]), int(l[3]))) for l in links)
@@ -744,6 +789,27 @@ def _postconditions(res, plan: ProteinPlan, req, stage: Path, names, out_dir: Pa
                  values={"echo": echoed, "topology": realised}))
     Ck(Check(name="histidine_states_as_requested", passed=ok_his, values={"policy": req.histidines,
                                                                           "states": res.histidines}))
+    if plan.ff.terminal_blocks:
+        realised, ok_tb = {}, True
+        for ch, rec in zip(plan.chains, res.chains):
+            for kind, k, want in (("start", ch.residues[0], rec.start_terminus),
+                                  ("end", ch.residues[-1], rec.end_terminus)):
+                r = st.residues[k]
+                main = plan.ff.building_block(r.resname) or (plan.ff.histidine_states() or [r.resname])[0]
+                if r.key in plan.his_named or r.key in plan.his_generic:
+                    main = res.histidines.get(r.key) or main
+                block = plan.ff.terminal_block(main, kind)
+                have = atoms_top.get(r.key, set())
+                tb, mb = set(plan.ff.rtp.get(block or "", [])), set(plan.ff.rtp.get(main, []))
+                got = block if block and (tb - mb) <= have and not ((mb - tb) & have) else None
+                realised[f"{ch.label}:{kind}"] = got
+                ok_tb = ok_tb and got is not None and got == want
+        Ck(Check(name="terminal_blocks_realised", passed=ok_tb,
+                 detail="terminal-block force field: each chain end carries exactly its terminal building block's "
+                        "atoms (and none of the main block's that the terminal block replaces)",
+                 values={"realised": realised, "requested": {f"{c.chain}:{k}": (c.start_terminus if k == "start"
+                                                                                else c.end_terminus)
+                                                             for c in res.chains for k in ("start", "end")}}))
     got_ss = {frozenset(p) for p in _topology_disulfides(top, plan)}
     same = [c for c in plan.ss_candidates if c[3]]
     want_ss = ({frozenset((a, b)) for a, b, _, _ in same} if req.disulfides == "geometric" else

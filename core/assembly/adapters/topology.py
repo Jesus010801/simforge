@@ -25,6 +25,9 @@ from typing import Optional
 _SECTION_RE = re.compile(r"^\[\s*([^\]]+?)\s*\]")
 _INCLUDE_RE = re.compile(r'^#include\s+["<](.+?)[">]')
 _PTYPES = frozenset({"A", "S", "V", "D"})
+#: ``[ atoms ]`` residue number, optionally followed by a PDB insertion code (``184A``): pdb2gmx
+#: writes the code there when it keeps the input numbering, and grompp accepts it
+_RESNR_RE = re.compile(r"^(-?\d+)([A-Za-z]?)$")
 
 
 @dataclass
@@ -35,6 +38,9 @@ class TopAtom:
     name: str
     charge: float
     mass: Optional[float]
+    #: PDB insertion code carried by the residue number ("" when none); residue identity is
+    #: (resnr, icode), so 184 and 184A are two residues
+    icode: str = ""
 
 
 @dataclass
@@ -61,7 +67,7 @@ class MoleculeType:
         out: list[str] = []
         last = None
         for a in self.atoms:
-            key = (a.resnr, a.resname)
+            key = (a.resnr, a.icode, a.resname)
             if key != last:
                 out.append(a.resname)
                 last = key
@@ -251,10 +257,14 @@ def _process(path: Path, topo: ParsedTopology, state: dict, defines: set[str],
         elif sec == "atoms" and state["mol"] is not None:
             if len(tok) < 7:
                 continue
+            rm = _RESNR_RE.match(tok[2])
             try:
+                if rm is None:
+                    raise ValueError(tok[2])
                 state["mol"].atoms.append(TopAtom(
-                    atype=tok[1], resnr=int(tok[2]), resname=tok[3], name=tok[4],
-                    charge=float(tok[6]), mass=float(tok[7]) if len(tok) > 7 and _is_number(tok[7]) else None))
+                    atype=tok[1], resnr=int(rm.group(1)), resname=tok[3], name=tok[4],
+                    charge=float(tok[6]), mass=float(tok[7]) if len(tok) > 7 and _is_number(tok[7]) else None,
+                    icode=rm.group(2)))
             except ValueError:
                 topo.warnings.append(f"unparseable [ atoms ] line in {path.name}: {line!r}")
         elif sec in ("bonds", "constraints") and state["mol"] is not None:

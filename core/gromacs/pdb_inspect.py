@@ -153,6 +153,9 @@ class ForceFieldLibrary:
     #: RTP entries defined by the force field's amino-acid database (``aminoacids*.rtp``)
     protein_blocks: set[str] = field(default_factory=set)
     r2b: dict[str, str] = field(default_factory=dict)              # input name -> building block
+    #: .r2b terminal columns: input name -> (N-terminal block, C-terminal block); None for "-"
+    r2b_termini: dict[str, tuple[Optional[str], Optional[str]]] = field(default_factory=dict)
+    rtp_charge: dict[str, float] = field(default_factory=dict)     # building block -> total charge
     n_termini: list[str] = field(default_factory=list)             # .n.tdb entry names, file order
     c_termini: list[str] = field(default_factory=list)
     #: pdb2gmx input-name translation (``xlateat.dat``): residue (or "protein") -> {input: gromacs}
@@ -176,6 +179,31 @@ class ForceFieldLibrary:
             bb = self.r2b[resname]
             return bb if bb in self.rtp else None
         return resname if resname in self.rtp else None
+
+    @property
+    def terminal_blocks(self) -> bool:
+        """Termini come from terminal residue building blocks (``.r2b`` N-/C-terminal columns,
+        e.g. AMBER's NALA/CALA), not from a termini database: the ``.tdb`` files define no
+        entry, so pdb2gmx asks no terminus question and prints no terminus echo."""
+        return not self.n_termini and not self.c_termini and bool(self.r2b_termini)
+
+    def terminal_block(self, resname: str, kind: str) -> Optional[str]:
+        """The building block pdb2gmx uses for ``resname`` at a chain start/end (terminal-block
+        force fields); None when the force field has none (the main block is used)."""
+        key = resname if resname in self.r2b_termini else next(
+            (k for k, v in self.r2b.items() if v == resname and k in self.r2b_termini), None)
+        if key is None:
+            return None
+        bb = self.r2b_termini[key][0 if kind == "start" else 1]
+        return bb if bb in self.rtp else None
+
+    def terminal_charge_delta(self, resname: str, kind: str) -> Optional[float]:
+        """Charge the terminal block adds to the residue's main block (+1: NH3+, -1: COO-)."""
+        tb = self.terminal_block(resname, kind)
+        main = self.building_block(resname)
+        if tb is None or main is None or tb not in self.rtp_charge or main not in self.rtp_charge:
+            return None
+        return round(self.rtp_charge[tb] - self.rtp_charge[main], 3)
 
     def histidine_states(self) -> list[str]:
         return sorted(n for n in self.rtp if n.startswith("HI") and n != HISTIDINE_GENERIC)
@@ -237,12 +265,19 @@ def load_forcefield(ff_dir: Path, data_dir: Optional[Path] = None) -> ForceField
                         lib.protein_blocks.add(cur)
                 continue
             if cur and sub == "atoms" and line:
-                lib.rtp[cur].append(line.split()[0])
+                tok = line.split()
+                lib.rtp[cur].append(tok[0])
+                try:
+                    lib.rtp_charge[cur] = lib.rtp_charge.get(cur, 0.0) + float(tok[2])
+                except (IndexError, ValueError):
+                    pass
     for r2b in sorted(ff_dir.glob("*.r2b")):
         for raw in r2b.read_text(errors="replace").splitlines():
             parts = raw.split(";", 1)[0].split()
             if len(parts) >= 2:
                 lib.r2b[parts[0]] = parts[1]
+            if len(parts) >= 4:
+                lib.r2b_termini[parts[0]] = tuple(None if x == "-" else x for x in parts[2:4])
     for attr, pattern in (("n_termini", "*.n.tdb"), ("c_termini", "*.c.tdb")):
         names: list[str] = []
         for tdb in sorted(ff_dir.glob(pattern)):
@@ -285,8 +320,13 @@ def classify_layout(st: PdbStructure, ff: ForceFieldLibrary, keep: Optional[set[
         if keep is not None and not any(i in keep for i in r.atoms):
             continue
         # an amino-acid building block of this force field (HISD, ASPH, CYX, ...) or a residue
-        # name SimForge knows as an amino acid (unknown ones are refused later, never guessed)
-        is_protein = ff.building_block(r.resname) in ff.protein_blocks or classify_resname(r.resname) == "amino_acid"
+        # name SimForge knows as an amino acid (unknown ones are refused later, never guessed).
+        # Force fields also keep ions and water in their amino-acid database (AMBER's
+        # aminoacids.rtp defines CA, NA, CL, HOH, ...): a residue whose canonical class is ion or
+        # water is never protein, whatever database defines its building block.
+        cls = classify_resname(r.resname)
+        is_protein = cls not in ("ion", "water") and (
+            ff.building_block(r.resname) in ff.protein_blocks or cls == "amino_acid")
         (prot if is_protein else rest).append(k)
     order = sorted(prot + rest)
     first_rest = next((j for j, k in enumerate(order) if k in rest), len(order))
