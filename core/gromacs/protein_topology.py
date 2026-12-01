@@ -40,6 +40,11 @@ not passed to pdb2gmx; it is appended unchanged to the generated coordinates.  A
 protein when its canonical class is ion or water, even if the force field's amino-acid database
 defines a building block for it (AMBER's aminoacids.rtp defines CA, NA, CL, HOH, ...).
 
+Structural (e.g. crystallographic) waters of that tail need hydrogens: they are passed to pdb2gmx
+after the protein chains with the assembly target's water model (``-water <model>``, never
+guessed), renamed to the water moleculetype's residue name, and kept as their own
+``[ molecules ]`` entry; output order = protein chains, structural waters, remainder.
+
 Termini come either from the force field's termini database (``.tdb`` menu, answered through
 ``-ter``) or — when the database defines no entry, as in AMBER — from the terminal residue
 building blocks of the ``.r2b`` table (NALA/CALA...): pdb2gmx then asks and echoes nothing, so
@@ -171,14 +176,14 @@ def plan_protein(structure_pdb: Path, ff_dir: Path, altloc_policy: Optional[str]
     plan.chains = PI.chains(st, lay.protein)
     plan.chain_of = {k: c.label for c in plan.chains for k in c.residues}
     seen: dict[str, int] = {}
-    for k in lay.protein + lay.remainder:
+    for k in lay.protein + lay.remainder + lay.waters:
         key = st.residues[k].key
         if key in seen:
             _diag(plan, "unsupported", f"residue identity {key} occurs more than once (chain, number and "
                   "insertion code do not identify one residue)", st.residues[k])
         seen.setdefault(key, k)
     plan.by_key = seen
-    for k in lay.remainder:
+    for k in lay.remainder + lay.waters:
         if st.residues[k].icode:
             _diag(plan, "unsupported", "insertion code in the non-protein remainder (GRO cannot carry it and the "
                   "remainder is copied unchanged)", st.residues[k])
@@ -194,6 +199,12 @@ def plan_protein(structure_pdb: Path, ff_dir: Path, altloc_policy: Optional[str]
     for ch in plan.chains:
         for b in PI.chain_breaks(st, ch, keep):
             _diag(plan, "unsupported", f"chain {ch.label}: {b}")
+    for k in lay.waters:
+        heavy = [st.atoms[i].name for i in st.residues[k].atoms if i in keep and not st.atoms[i].is_hydrogen]
+        if heavy != ["O"] and heavy != ["OW"]:
+            _diag(plan, "unsupported", f"water residue with heavy atoms {heavy} (one oxygen expected)",
+                  st.residues[k])
+        plan.out_num[k] = st.residues[k].resnum
     for p in PI.covalent_contacts(st, lay.protein, lay.remainder, keep):
         _diag(plan, "unsupported", f"protein/non-protein link: {p}")
     his_states = set(ff.histidine_states())
@@ -286,6 +297,12 @@ def request_violations(plan: ProteinPlan, req: ProteinTopologyRequest) -> list[V
                                    "intra-chain CYS SG pair"))
     if req.hydrogens == "preserve" and not plan.has_hydrogens:
         pass                                    # nothing to preserve: pdb2gmx builds them either way
+    if plan.layout is not None and plan.layout.waters and not req.structural_water_model:
+        V.append(Violation(field="structural_water_model", message=f"{len(plan.layout.waters)} structural water "
+                           "residue(s) need a water model to build their hydrogens (the assembly target's "
+                           "solvent.water_model)"))
+    if plan.layout is not None and not plan.layout.waters and req.structural_water_model:
+        V.append(Violation(field="structural_water_model", message="no structural water in the structure"))
     for ch in plan.chains:
         first, last = plan.structure.residues[ch.residues[0]], plan.structure.residues[ch.residues[-1]]
         if ff.terminal_blocks:
@@ -427,7 +444,8 @@ def generate_protein_topology(structure_pdb: Path, request: ProteinTopologyReque
     # ── command + precomputed stdin ─────────────────────────────────────
     args = ["pdb2gmx", "-f", STAGED_PDB, "-o", names["output_coordinates"] if not plan.layout.remainder else
             "protein_only.gro", "-p", f"{prefix}.top", "-i", f"{prefix}_posre.itp", "-ff",
-            request.forcefield, "-water", "none", "-merge", "no", "-chainsep", "id_or_ter"]
+            request.forcefield, "-water", request.structural_water_model or "none", "-merge", "no",
+            "-chainsep", "id_or_ter"]
     if request.hydrogens == "rebuild":
         args.append("-ignh")
     same = [c for c in plan.ss_candidates if c[3]]
@@ -464,6 +482,8 @@ def generate_protein_topology(structure_pdb: Path, request: ProteinTopologyReque
     # ── outputs: remainder splice, includes, posre ─────────────────────
     gro_name = names["output_coordinates"]
     prot_gro = st.path / ("protein_only.gro" if plan.layout.remainder else gro_name)
+    if plan.layout.waters and prot_gro.is_file() and (st.path / f"{prefix}.top").is_file():
+        _rename_structural_waters(prot_gro, st.path / f"{prefix}.top", plan)
     if plan.layout.remainder and prot_gro.is_file():
         (st.path / gro_name).write_text(_with_remainder(prot_gro, plan))
     if len(plan.chains) == 1 and (st.path / f"{prefix}.top").is_file():
@@ -509,6 +529,9 @@ def _split_single_chain(stage: Path, prefix: str, label: str) -> None:
     text = top.read_text()
     a = text.index("[ moleculetype ]")
     b = re.search(r"(?m)^\[\s*system\s*\]", text).start()
+    w = re.search(r"(?m)^; Include water topology", text[a:b])       # pdb2gmx -water <model>
+    if w is not None:
+        b = a + w.start()
     itp_name, posre_old, posre_new = (f"{prefix}_Protein_chain_{label}.itp", f"{prefix}_posre.itp",
                                       f"{prefix}_posre_Protein_chain_{label}.itp")
     body = text[a:b].rstrip() + "\n"
@@ -536,6 +559,13 @@ def _staged_pdb(plan: ProteinPlan, renames: dict[str, str]) -> str:
                 if new:
                     line = line[:17] + f"{new:<4s}" + line[21:]       # columns 18-21 (4-char names fit)
                 lines.append(line)
+        lines.append("TER")
+    for k in plan.layout.waters:
+        for i in st.residues[k].atoms:
+            if i in keep:
+                line = st.atoms[i].line.ljust(54)
+                lines.append(line[:16] + " " + line[17:])
+    if plan.layout.waters:
         lines.append("TER")
     head = [plan.structure.cryst1] if plan.structure.cryst1 else []
     return "\n".join(head + lines + ["END"]) + "\n"
@@ -681,6 +711,45 @@ def _topology_disulfides(top, plan: ProteinPlan) -> list[tuple[str, str]]:
     return out
 
 
+def _water_entry(top_path: Path) -> Optional[tuple[str, int, str]]:
+    """(moleculetype, count, residue name) of the structural-water [ molecules ] entry pdb2gmx wrote."""
+    from core.assembly.adapters.topology import clear_cache, parse_topology
+    from core.assembly.classify import moleculetype_kind
+    clear_cache()
+    top = parse_topology(top_path, data_dir=gromacs_data_prefix())
+    for name, n in top.molecules:
+        mt = top.moleculetype(name)
+        if mt is not None and moleculetype_kind(mt) == "water":
+            return name, n, mt.atoms[0].resname
+    return None
+
+
+def _rename_structural_waters(prot_gro: Path, top_path: Path, plan: ProteinPlan) -> None:
+    """pdb2gmx keeps the input residue name of waters (HOH) while the water moleculetype names its
+    residue after itself (SOL): the structural-water residues (the trailing ones of pdb2gmx's
+    output) take the moleculetype's residue name, so topology and coordinates agree atom by atom."""
+    entry = _water_entry(top_path)
+    if entry is None:
+        return
+    lines = prot_gro.read_text().splitlines()
+    n = int(lines[1].split()[0])
+    body = lines[2:2 + n]
+    want = len(plan.layout.waters)
+    seen, k = 0, len(body)
+    last = None
+    while k > 0 and seen <= want:
+        key = body[k - 1][:10]
+        if key != last:
+            seen += 1
+            last = key
+        if seen > want:
+            break
+        k -= 1
+    for j in range(k, len(body)):
+        body[j] = body[j][:5] + f"{entry[2][:5]:<5s}" + body[j][10:]
+    prot_gro.write_text("\n".join([lines[0], lines[1], *body, *lines[2 + n:]]) + "\n")
+
+
 def _with_remainder(prot_gro: Path, plan: ProteinPlan) -> str:
     lines = prot_gro.read_text().splitlines()
     n = int(lines[1].split()[0])
@@ -714,8 +783,10 @@ def _finalize_text(stage: Path, names: dict[str, str], req, ffd: Path, out_dir: 
             text = re.sub(r'#include "(?:[^"]*/)?' + re.escape(ffd.name) + r'/', f'#include "{ff_rel}/', text)
         if not req.posre:
             text = _POSRE_BLOCK.sub("", text)
-        if role == "output_topology" and req.extra_includes:
-            block = "".join(f'#include "{inc}"\n' for inc in req.extra_includes)
+        present = set(re.findall(r'(?m)^#include "([^"]+)"', text))
+        extra = [inc for inc in req.extra_includes if inc not in present]
+        if role == "output_topology" and extra:
+            block = "".join(f'#include "{inc}"\n' for inc in extra)
             text = re.sub(r"(?m)^\[\s*system\s*\]", lambda m: block + "\n" + m.group(0), text, count=1)
         p.write_text(text)
     if not req.posre:
@@ -738,7 +809,7 @@ def _postconditions(res, plan: ProteinPlan, req, stage: Path, names, out_dir: Pa
     Ck(Check(name="no_conflicting_atomtype_definitions", passed=not top.atomtype_redefinitions))
     n_rem = sum(1 for k in plan.layout.remainder for i in st.residues[k].atoms if i in keep)
     res.remainder_atoms = n_rem
-    prot_atoms = gro.n_atoms - n_rem
+    prot_atoms = gro.n_atoms - n_rem                       # pdb2gmx's part: protein chains + structural waters
     # the protein topology describes exactly the generated protein coordinates (the remainder is
     # another component, appended unchanged and described by its own topology)
     pgro = C.read(stage / "protein_only.gro") if n_rem else gro
@@ -746,9 +817,33 @@ def _postconditions(res, plan: ProteinPlan, req, stage: Path, names, out_dir: Pa
     Ck(Check(name="protein_topology_coordinates_consistent", passed=al.consistent and pgro.n_atoms == prot_atoms,
              detail=f"{al.status}: {al.detail}"))
     res.molecules = [[n, c] for n, c in top.molecules]
-    Ck(Check(name="one_moleculetype_per_chain", passed=len(top.molecules) == len(plan.chains)
-             and all(c == 1 for _, c in top.molecules), values={"molecules": res.molecules,
-                                                                  "chains": [c.label for c in plan.chains]}))
+    from core.assembly.classify import moleculetype_kind
+    chain_mols = [(n, c) for n, c in top.molecules
+                  if top.moleculetype(n) is None or moleculetype_kind(top.moleculetype(n)) != "water"]
+    water_mols = [(n, c) for n, c in top.molecules if (n, c) not in chain_mols]
+    Ck(Check(name="one_moleculetype_per_chain", passed=len(chain_mols) == len(plan.chains)
+             and all(c == 1 for _, c in chain_mols), values={"molecules": res.molecules,
+                                                              "chains": [c.label for c in plan.chains]}))
+    n_wat = len(plan.layout.waters)
+    wat_res = [r for r in pgro.residues()][len(pgro.residues()) - n_wat:] if n_wat else []
+    if n_wat or water_mols:
+        w_in = [(st.residues[k], next(st.atoms[i] for i in st.residues[k].atoms if i in keep
+                                      and not st.atoms[i].is_hydrogen)) for k in plan.layout.waters]
+        ok_w = len(water_mols) == 1 and water_mols[0][1] == n_wat and len(wat_res) == n_wat
+        worst_w = 0.0
+        for (r_in, o_in), r_out in zip(w_in, wat_res):
+            names_w = pgro.atomname[r_out.start:r_out.end]
+            heavy = [j for j, nm in zip(range(r_out.start, r_out.end), names_w) if not PI.is_hydrogen_name(nm)]
+            if len(heavy) != 1 or r_out.resnum != r_in.resnum:
+                ok_w = False
+                continue
+            worst_w = max(worst_w, float(np.abs(pgro.coords[heavy[0]] - o_in.xyz).max()))
+        res.structural_waters = {r_in.key: r_out.resnum for (r_in, _), r_out in zip(w_in, wat_res)}
+        Ck(Check(name="structural_waters_preserved", passed=ok_w and worst_w <= COORD_TOL_NM,
+                 detail="each structural water keeps its oxygen position and residue number; hydrogens built "
+                        "by pdb2gmx with the requested water model; one water [ molecules ] entry",
+                 values={"waters": n_wat, "molecules": [list(m) for m in water_mols],
+                         "max_oxygen_deviation_nm": round(worst_w, 5), "model": req.structural_water_model}))
     if al.consistent:
         res.component_blocks = [{"moleculetype": blk.moleculetype, "topology": names[f"chain_topology:{ch.label}"],
                                  "start": blk.start, "end": blk.end} for ch, blk in zip(plan.chains, al.blocks)]
@@ -823,7 +918,8 @@ def _postconditions(res, plan: ProteinPlan, req, stage: Path, names, out_dir: Pa
 
     # residue-level semantic mapping: same residues in the same order; heavy atoms by name
     # (terminal O/OXT -> force-field terminal names matched by coordinates), coordinates within COORD_TOL_NM
-    out_res = [r for r in gro.residues() if r.start < prot_atoms]
+    wat_atoms = sum(r.end - r.start for r in wat_res)
+    out_res = [r for r in gro.residues() if r.start < prot_atoms - wat_atoms]
     in_res = [st.residues[k] for ch in plan.chains for k in ch.residues]
     ok_count = len(out_res) == len(in_res)
     Ck(Check(name="residue_count_preserved", passed=ok_count, values={"in": len(in_res), "out": len(out_res)}))

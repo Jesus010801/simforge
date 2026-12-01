@@ -17,7 +17,7 @@ from analysis.campaign.structure.residue_classes import classify_resname
 from core.assembly.adapters.forcefield import atomtype_collisions
 from core.assembly.adapters.topology import MoleculeType
 from core.assembly.box import target_compliance as box_target_compliance
-from core.assembly.classify import generic_name, moleculetype_kind
+from core.assembly.classify import generic_name, moleculetype_kind, partition_solvent
 from core.assembly.models import (
     ArtifactStatus, Classification, Evidence, Facet, FacetStatus, LigandState, MolecularState,
     Progress, StateComponent, Strength,
@@ -167,6 +167,19 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
     cls_atoms: dict[str, list[int]] = {}
     for r in view.residues():
         cls_atoms.setdefault(classify_resname(r.resname), []).extend(range(r.start, r.end))
+    # refine the bulk/structural partition with the evidence the resolution holds: the topology
+    # separates a structural water entry from the bulk one even when both are contiguous in the
+    # coordinates and places ions inside solute moleculetypes; the verified SOLVATE lineage tells
+    # which ions were already present before solvation
+    blocks = [b for b in (al.blocks if al is not None else []) if b.moleculetype in mts]
+    wblocks = [(b.start, b.end) for b in blocks if moleculetype_kind(mts[b.moleculetype]) == "water"]
+    sblocks = [(b.start, b.end) for b in blocks if moleculetype_kind(mts[b.moleculetype]) not in ("water", "ions")]
+    pre_ions, prov = presolvation_ions(res)
+    sw, sw_prov = generated_structural_waters(res)
+    partition_solvent(comp, view, wblocks or None, solute_blocks=sblocks, presolvation_ions=pre_ions,
+                      provenance=prov, structural_water_resnums=sw, water_provenance=sw_prov)
+    if comp.solvent_role_ambiguity:
+        st.warnings.append(comp.solvent_role_ambiguity)
 
     def coverage(cls: str) -> tuple[int, int]:
         idx = cls_atoms.get(cls, [])
@@ -204,11 +217,38 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
     if comp.residues_by_class.get("lipid"):
         add_component("membrane", "membrane", "membrane (" + ",".join(comp.resnames_by_class["lipid"]) + ")",
                       "lipid", kind_molecules("membrane") or None)
+    structural_idx = {i for r in comp.structural for i in range(r.start, r.end)}
+
+    def bulk_component(cid_, kind, label, cls, n):
+        idx = [i for i in cls_atoms.get(cls, []) if i not in structural_idx]
+        cov = int(covered[idx].sum()) if idx else 0
+        st.components.append(StateComponent(
+            id=cid_, kind=kind, label=label, resnames=sorted({view.resname[i] for i in idx}),
+            residue_count=n, atom_count=len(idx), segments=n, topology_covered=(cov == len(idx)) if idx else None,
+            topology_molecules=sorted({b.moleculetype for b in (al.blocks if al else [])
+                                       if b.moleculetype in mts and moleculetype_kind(mts[b.moleculetype]) == kind
+                                       and b.start not in structural_idx}),
+            classification=Classification.from_evidence(kind, [_ev(
+                "solvent_partition", f"{n} bulk {cls} residue(s); {comp.partition_basis}", Strength.MODERATE, [cid])])))
+
     if comp.water_molecules:
-        add_component("water", "water", "water", "water", comp.water_molecules)
+        bulk_component("water", "water", "water (bulk solvent)", "water", comp.water_molecules)
     if comp.ions:
-        add_component("ions", "ions", "ions " + ", ".join(f"{k}:{v}" for k, v in sorted(comp.ion_counts.items())),
-                      "ion", comp.ions)
+        bulk_component("ions", "ions", "ions " + ", ".join(f"{k}:{v}" for k, v in sorted(comp.bulk_ion_counts.items())),
+                       "ion", comp.ions)
+    for sr in comp.structural:
+        kind = "structural_ion" if sr.cls == "ion" else "structural_water"
+        coord = _coordination(view, sr, structural_idx)
+        cov_ = bool(covered[sr.start:sr.end].all())
+        blk = al.block_for_atom(sr.start) if al is not None else None
+        st.components.append(StateComponent(
+            id=f"{kind}:{sr.resname}{sr.resnum}{(':' + sr.chain) if sr.chain else ''}:{sr.start + 1}", kind=kind,
+            label=f"structural {sr.cls} {sr.resname} {sr.resnum}", resnames=[sr.resname], residue_count=1,
+            atom_count=sr.end - sr.start, topology_covered=cov_,
+            topology_molecules=[blk.moleculetype] if (blk is not None and cov_) else [],
+            classification=Classification.from_evidence(kind, [
+                _ev("solvent_partition", comp.partition_basis, Strength.STRONG, [cid]),
+                _ev("coordination", coord, Strength.MODERATE, [cid])])))
 
     # ── ligands ───────────────────────────────────────────────────────────
     in_place: dict[str, Evidence] = {}
@@ -242,6 +282,7 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
                      "protein")
     _component_facet(res, view, al, cls_atoms.get("lipid", []), covered, F, "membrane_topology",
                      ComponentType.MEMBRANE, "membrane")
+    _structural_facet(res, view, comp, covered, target, F)
 
     ligs = res.ligands
     if not ligs:
@@ -365,7 +406,8 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
                           "explicit solvent not required by the assembly target"
                           + (f" ({comp.water_molecules} water molecules present)" if comp.water_molecules else ""))
     elif comp.water_molecules:
-        F["solvent"] = _f("solvent", S, f"{comp.water_molecules} water molecules")
+        F["solvent"] = _f("solvent", S, f"{comp.water_molecules} water molecules"
+                          + (f" — {comp.solvent_role_ambiguity}" if comp.solvent_role_ambiguity else ""))
     else:
         F["solvent"] = _f("solvent", A, "no water molecules in the frontier")
 
@@ -384,25 +426,20 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
     if topo is not None and al is not None and al.consistent:
         q = net_charge(topo, al.blocks)
     st.net_charge = None if q is None else round(q, 4)
-    conc = ("unspecified" if target.ion_concentration_M is None else f"{target.ion_concentration_M} M")
-    if not target.solvent_required and not comp.water_molecules:
-        F["ions"] = _f("ions", NA, "no explicit solvent required by the assembly target")
-    elif not comp.water_molecules:
-        F["ions"] = _f("ions", A, "unsolvated system")
-    elif q is None:
-        F["ions"] = _f("ions", U if comp.ions else A, "net charge unknown (no consistent topology)")
-    elif comp.ions and target.ions_validation_required:
-        # an explicit ion target decides conformance (integral balance, residue, species,
-        # concentration) — never a charge threshold
-        F["ions"] = _f("ions", U, f"{comp.ions} ions, net charge {q:+.4f} e; conformance to the assembly "
-                       "target (neutralization, species, concentration) not yet validated")
-    elif abs(q) <= target.neutral_tolerance_e and (comp.ions or target.ion_concentration_M == 0):
-        F["ions"] = _f("ions", S, f"net charge {q:+.4f} e with {comp.ions} ions"
-                       + (" (non-integral residue reported, never altered)" if abs(q - round(q)) > 1e-3 else ""))
-    elif comp.ions:
-        F["ions"] = _f("ions", I, f"ions present but net charge {q:+.4f} e")
-    else:
-        F["ions"] = _f("ions", A, f"no ions; net charge {q:+.4f} e; target concentration {conc}")
+    F["ions"] = _ions_facet(comp, comp.ions, q, target)
+    if comp.unresolved_ions:
+        alt = _ions_facet(comp, comp.ions - len(comp.unresolved_ions), q, target)
+        if alt.status != F["ions"].status:
+            # the role decides whether ions are added: say so, and keep the non-mutating reading
+            tags = ", ".join(f"{r.resname}{r.resnum}" for r in comp.unresolved_ions[:8]) + (
+                " ..." if len(comp.unresolved_ions) > 8 else "")
+            what = {A: "ADD_IONS would run (a second ionization)", I: "the ion state would be inconsistent",
+                    U: "VALIDATE_ION_STATE would check it", S: "it would be satisfied"}.get(alt.status, alt.status.value)
+            msg = (f"ion role ambiguous: {len(comp.unresolved_ions)} ion(s) listed before the bulk solvent ({tags}) "
+                   "have no role evidence (assembly provenance, solute moleculetype); counted as bulk electrolyte "
+                   f"(ions {F['ions'].status.value}); as structural ions {what}")
+            F["ions"] = _f("ions", F["ions"].status, F["ions"].detail + f" — {msg}", F["ions"].evidence)
+            st.warnings.append(msg)
 
     sim = res.simulation_evidence
     if sim:
@@ -432,6 +469,147 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
         st.progress = Progress.INPUTS
     st.facets = {k: F[k] for k in FACET_ORDER if k in F}
     return st
+
+
+def _ions_facet(comp, n_ions: int, q, target: TargetOptions) -> Facet:
+    """The ``ions`` facet for ``n_ions`` bulk ions (structural ions never count; their charge is in q)."""
+    conc = ("unspecified" if target.ion_concentration_M is None else f"{target.ion_concentration_M} M")
+    if not target.solvent_required and not comp.water_molecules:
+        return _f("ions", NA, "no explicit solvent required by the assembly target")
+    if not comp.water_molecules:
+        return _f("ions", A, "unsolvated system")
+    if q is None:
+        return _f("ions", U if n_ions else A, "net charge unknown (no consistent topology)")
+    if n_ions and target.ions_validation_required:
+        # an explicit ion target decides conformance (integral balance, residue, species,
+        # concentration) — never a charge threshold
+        return _f("ions", U, f"{n_ions} ions, net charge {q:+.4f} e; conformance to the assembly "
+                  "target (neutralization, species, concentration) not yet validated")
+    if abs(q) <= target.neutral_tolerance_e and (n_ions or target.ion_concentration_M == 0):
+        return _f("ions", S, f"net charge {q:+.4f} e with {n_ions} ions"
+                  + (" (non-integral residue reported, never altered)" if abs(q - round(q)) > 1e-3 else ""))
+    if n_ions:
+        return _f("ions", I, f"ions present but net charge {q:+.4f} e")
+    return _f("ions", A, f"no ions; net charge {q:+.4f} e; target concentration {conc}")
+
+
+def _frontier_ancestor_edges(res: Resolution, operation: str) -> list:
+    """Verified, succeeded provenance-sidecar edges of ``operation`` whose output coordinates are the
+    frontier coordinates or one of their verified lineage ancestors."""
+    from core.assembly.resolve import _sha
+    lin, cid = res.options.lineage, res.frontier.coordinates
+    if lin is None or not cid:
+        return []
+    fsha = _sha(res, cid)
+    out = []
+    for e in sorted(lin.verified, key=lambda x: x.origin):
+        if e.operation != operation or e.source != "sidecar" or e.status != "succeeded":
+            continue
+        sha = next((sh for role, _, sh in e.outputs if role == "output_coordinates"), None)
+        if sha is not None and (sha == fsha or lin.path_between(sha, fsha)):
+            out.append(e)
+    return out
+
+
+def generated_structural_waters(res: Resolution) -> tuple[Optional[list[int]], str]:
+    """Output residue numbers of the structural waters pdb2gmx processed (verified
+    GENERATE_PROTEIN_TOPOLOGY sidecar of a frontier ancestor), with the evidence."""
+    import json
+    for e in _frontier_ancestor_edges(res, "generate_protein_topology"):
+        try:
+            sidecar = Path(res.discovery.root) / e.origin                  # origin is project-relative
+            waters = json.loads(sidecar.read_text()).get("result", {}).get("structural_waters") or {}
+        except (OSError, ValueError):
+            continue
+        if waters and dict(e.checks).get("structural_waters_preserved"):
+            return sorted(int(v) for v in waters.values()), f"verified GENERATE_PROTEIN_TOPOLOGY provenance ({Path(e.origin).name})"
+    return None, ""
+
+
+def presolvation_ions(res: Resolution) -> tuple[Optional[list[str]], str]:
+    """Ion residue names (in order) of the unsolvated input of the verified SOLVATE edge the
+    frontier coordinates descend from, with the evidence; (None, why) without such provenance.
+
+    Only a succeeded provenance sidecar whose ``input_atoms_preserved`` postcheck passed counts,
+    and its input coordinates must be a discovered artifact: every ion it holds was there before
+    the assembly solvated the system (SOLVATE never runs on a solvated frontier)."""
+    from core.assembly.resolve import _sha
+    by_sha = {_sha(res, a): a for a in res.views}
+    for e in _frontier_ancestor_edges(res, "solvate"):
+        inp = next((sh for role, sh in e.inputs if role == "input_coordinates"), None)
+        if inp is None or not dict(e.checks).get("input_atoms_preserved"):
+            continue
+        aid = by_sha.get(inp)
+        if aid is None or aid not in res.views:
+            return None, "the verified SOLVATE input coordinates are not available"
+        seq = [r.resname for r in res.views[aid].residues() if classify_resname(r.resname) == "ion"]
+        return seq, f"verified SOLVATE lineage: {res.record(aid).path} held ions {seq} before solvation"
+    return None, "no verified SOLVATE lineage leads to the frontier"
+
+
+def _coordination(view, sr, structural_idx: set, cutoff_nm: float = 0.30) -> str:
+    """Evidence only: solute N/O/S atoms and structural/bulk water oxygens within ``cutoff_nm``."""
+    from utils.atom_names import is_heavy_atom_name
+    c = view.coords[sr.start]
+    d = np.linalg.norm(view.coords - c, axis=1)
+    near = [i for i in np.nonzero(d < cutoff_nm)[0] if not (sr.start <= i < sr.end)
+            and is_heavy_atom_name(view.atomname[i]) and view.atomname[i][:1] in "NOS"]
+    solute = [f"{view.resname[i]}{view.resnum[i]}:{view.atomname[i]} {d[i]:.3f}" for i in near
+              if classify_resname(view.resname[i]) not in ("water", "ion")]
+    water = [f"{view.resname[i]}{view.resnum[i]}:{view.atomname[i]} {d[i]:.3f}" for i in near
+             if classify_resname(view.resname[i]) == "water"]
+    return (f"within {cutoff_nm} nm: {len(solute)} solute N/O/S {solute[:8]}; {len(water)} water O {water[:6]}")
+
+
+def _target_definitions(res: Resolution, target: TargetOptions) -> list[MoleculeType]:
+    """Moleculetypes of the target's explicit water / ion includes (root-relative, else library)."""
+    from core.assembly.adapters.topology import parse_topology
+    out: list[MoleculeType] = []
+    root, data = Path(res.discovery.root), res.options.data_dir
+    for spec in (target.ions_include, target.water_include):
+        if not spec:
+            continue
+        for base in (root, data):
+            if base is not None and (Path(base) / spec).is_file():
+                out += parse_topology(Path(base) / spec, project_root=root, data_dir=data).moleculetypes
+                break
+    return out
+
+
+def _structural_facet(res: Resolution, view, comp, covered: np.ndarray, target: TargetOptions, F) -> None:
+    """``structural_topology``: every structural (solute) ion / water residue is described by the
+    frontier master, or a moleculetype whose atom sequence is exactly the residue's exists (project
+    topologies, the master's includes, the target's explicit includes), or — water only — its
+    hydrogens will be built by protein topology generation with the target's water model.
+    Otherwise ABSENT, and nothing may establish it automatically: planning blocks instead of
+    reporting ready."""
+    sr = comp.structural
+    if not sr:
+        F["structural_topology"] = _f("structural_topology", NA, "no structural water or ion")
+        return
+    defs = [mt for _, mt in res.library] + _target_definitions(res, target)
+    pdb_frontier = str(res.record(res.frontier.coordinates).path).lower().endswith((".pdb", ".ent"))
+    ok, missing = [], []
+    for r in sr:
+        tag = f"{r.cls} {r.resname} {r.resnum}{(' chain ' + r.chain) if r.chain else ''} (atoms {r.start + 1}-{r.end})"
+        if covered[r.start:r.end].all():
+            ok.append(f"{tag}: in the master")
+            continue
+        seq = [(view.resname[i][:5], view.atomname[i][:5]) for i in range(r.start, r.end)]
+        hit = next((mt for mt in defs if mt.n_atoms == len(seq)
+                    and [(a.resname[:5], a.name[:5]) for a in mt.atoms] == seq), None)
+        if hit is not None:
+            ok.append(f"{tag}: moleculetype {hit.name} ({Path(hit.source).name})")
+        elif r.cls == "water" and pdb_frontier and target.water_include:
+            ok.append(f"{tag}: hydrogens from {target.water_include} via protein topology generation")
+        else:
+            missing.append(tag)
+    if missing:
+        F["structural_topology"] = _f("structural_topology", A, f"no moleculetype definition describes structural "
+                                      f"{missing[:6]} (project topologies, the master's includes, the target's "
+                                      "ions.include / solvent.water_include); nothing is guessed — provide one")
+    else:
+        F["structural_topology"] = _f("structural_topology", S, "; ".join(ok[:8]) + (" ..." if len(ok) > 8 else ""))
 
 
 def _missing_definitions(res: Resolution, topo, comp, target: TargetOptions) -> list[tuple[str, str]]:
@@ -563,7 +741,7 @@ def _box_facet(view, comp, target: TargetOptions, F) -> None:
 
 
 FACET_ORDER = [
-    "protein_topology", "membrane_topology", "ligand_parameterization", "ligand_topology_normalized",
+    "protein_topology", "membrane_topology", "structural_topology", "ligand_parameterization", "ligand_topology_normalized",
     "ligand_parameterized_pose", "ligand_pose_geometry", "atomtype_namespace", "master_topology",
     "topology_synchronized", "topology_validated", "box_valid", "solvent", "membrane_core_water",
     "ions", "preflight",

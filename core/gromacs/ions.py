@@ -99,9 +99,21 @@ def add_ions(input_gro: Path, topology_in: Path, output_gro: Path, topology_out:
     res.cation_charge, res.anion_charge = qc, qa
     water_blocks = [b for b in al.blocks if top.moleculetype(b.moleculetype) is not None
                     and moleculetype_kind(top.moleculetype(b.moleculetype)) == "water"] if chk.passed else []
+    preserved: list = []
+    if chk.passed and request.solvent_block == "last" and water_blocks:
+        last = water_blocks[-1]
+        after_last = [b for b in al.blocks if b.start >= last.end and top.moleculetype(b.moleculetype) is not None
+                      and moleculetype_kind(top.moleculetype(b.moleculetype)) == "water"]
+        later_same = [b for b in al.blocks if b.start >= last.end and b.moleculetype == last.moleculetype]
+        if after_last or later_same:
+            V.append(Violation(field="solvent", message="the bulk solvent block is not the last water block"))
+        preserved = water_blocks[:-1]
+        water_blocks = [last]
+        res.preserved_water_blocks = [[b.moleculetype, b.matched_count, b.start + 1, b.end] for b in preserved]
     if chk.passed and len(water_blocks) != 1:
         V.append(Violation(field="solvent", message=f"genion needs one contiguous solvent block; found "
-                           f"{len(water_blocks)} water [ molecules ] block(s)"))
+                           f"{len(water_blocks)} water [ molecules ] block(s)"
+                           + (" (name the bulk block: solvent_block='last')" if len(water_blocks) > 1 else "")))
     if view.box_lengths() is None:
         V.append(Violation(field="input_coordinates", message="no simulation box"))
     V.extend(_relative_include_violations(top, topology_in, topology_out))
@@ -195,8 +207,15 @@ def _postconditions(res: AddIonsResult, before, top_in, wb, after, top_out, req:
     res.n_cations, res.n_anions = n_cat, n_an
     res.checks.append(Check(name="ions_added", passed=n_ions > 0, values={"cations": n_cat, "anions": n_an}))
 
-    sol_after = C.molecules_count(top_out, wb.moleculetype)
+    # the replaced block's own [ molecules ] entry (the last one of its moleculetype): earlier
+    # entries of the same moleculetype are structural water and must keep their counts
+    entries = [n for name, n in top_out.molecules if name == wb.moleculetype]
+    before_entries = [n for name, n in top_in.molecules if name == wb.moleculetype]
+    sol_after = entries[-1] if entries else 0
     res.solvent_after = sol_after
+    res.checks.append(Check(name="earlier_water_entries_unchanged", passed=entries[:-1] == before_entries[:-1],
+                            detail="genion changed only the bulk solvent entry",
+                            values={"before": before_entries, "after": entries}))
     res.checks.append(Check(name="solvent_decreased_by_ion_count", passed=wb.matched_count - sol_after == n_ions,
                             values={"before": wb.matched_count, "after": sol_after, "ions": n_ions}))
     expected_atoms = before.n_atoms - n_ions * (apw - 1)
@@ -206,7 +225,9 @@ def _postconditions(res: AddIonsResult, before, top_in, wb, after, top_out, req:
     kept = after.n_atoms >= prefix and C.same_identity(before, after, prefix) and bool(
         np.abs(after.coords[:prefix] - before.coords[:prefix]).max(initial=0.0) <= C.GRO_POSITION_TOL_NM)
     res.checks.append(Check(name="non_solvent_atoms_preserved", passed=kept,
-                            detail=f"atoms 1..{prefix} keep identity and position"))
+                            detail=f"atoms 1..{prefix} keep identity and position"
+                                   + (" (including the preserved structural water blocks "
+                                      f"{res.preserved_water_blocks})" if res.preserved_water_blocks else "")))
     chk, al = C.alignment_check("topology_coordinates_consistent", top_out, after)
     res.checks.append(chk)
 

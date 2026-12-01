@@ -2,11 +2,17 @@
 
 One test (or group) per reproducer of the 3PTB evidence archive (07_reproducers):
 
+* R1  a structural ion whose residue name is an AMBER amino-acid building block (CA) after a TER
+      record with the chain id of the protein was taken as protein ("chain identity ambiguous");
+      planning must also catch a structural ion no definition covers before reporting ready
 * R2  AMBER's termini databases are empty: termini are the .r2b terminal building blocks, with no
       prompt and no echo (charged -> StopIteration; explicit "None" -> prompt mismatch before)
 * R3  library force field + ligand with inline atomtypes + no master: atomtype namespace unknown
 * R4  [ atoms ] residue numbers carrying an insertion code ("184A") were dropped by the parser
 * R5  extending an existing master ignored the target's water / ion includes
+* R6  a structural Ca2+ counted as bulk ions after solvation, so ADD_IONS never ran; outside the
+      3PTB layout a role is never inferred from atom order (bulk ions listed before the water) nor
+      from one retained crystallographic water lying far from the solute
 
 The inputs are synthetic (a tracked 11-residue fragment, a Ca2+ placed on its Asp carboxylate and
 two waters coordinating it), built here so no untracked fixture is needed.
@@ -124,6 +130,39 @@ def amber_request(**kw) -> ProteinTopologyRequest:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# R1 — a structural ion is never protein; planning catches an uncovered one
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_r1_amber_ion_building_block_after_ter_is_not_protein(tmp_path):
+    pdb = complex_pdb(tmp_path / "c.pdb", waters=2)
+    ff = PI.load_forcefield(AMBER, DATA)
+    assert "CA" in ff.protein_blocks                          # the trap: AMBER's aminoacids.rtp defines CA
+    plan = PT.plan_protein(pdb, AMBER)
+    st = plan.structure
+    assert [c.label for c in plan.chains] == ["A"]            # no "A2" ion chain
+    assert [st.residues[k].resname for k in plan.layout.remainder] == ["CA"]
+    assert [st.residues[k].resname for k in plan.layout.waters] == ["HOH", "HOH"]
+    assert not [d for d in plan.diagnostics if d["kind"] == "unsupported"], plan.diagnostics
+
+
+def test_r1_planning_blocks_an_uncovered_structural_ion(tmp_path):
+    root = project(tmp_path, waters=0)
+    t = target(ions={"include": None})
+    m = reason(root, AssembleOptions(target=t)).manifest
+    f = m.initial_state.facets["structural_topology"]
+    assert f.status.value == "absent" and "CA 480" in f.detail
+    assert m.plan.status == "blocked"
+    assert any("structural_topology" in b for b in m.plan.blocking_reasons)
+    comps = {c.kind for c in m.initial_state.components}
+    assert "structural_ion" in comps and "ions" not in comps   # never bulk electrolyte
+
+    ready = reason(root, AssembleOptions(target=target())).manifest
+    f = ready.initial_state.facets["structural_topology"]
+    assert f.status.value == "satisfied" and "ions.itp" in f.detail
+    assert not any("structural_topology" in b for b in ready.plan.blocking_reasons)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # R2 — AMBER termini are terminal building blocks
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -168,6 +207,31 @@ def test_r2_amber_generation_uses_terminal_blocks(tmp_path):
     assert (res.chains[0].start_terminus, res.chains[0].end_terminus) == ("NTYR", "CPHE")
     assert res.molecules == [["Protein_chain_A", 1]] and res.remainder_atoms == 1
     assert read_gro(out / "p.gro").resname[-1] == "CA"
+
+
+@requires_gmx
+def test_r2_amber_generation_with_structural_ion_and_waters(tmp_path):
+    pdb = complex_pdb(tmp_path / "c.pdb", waters=2)
+    out = tmp_path / "o"
+    out.mkdir()
+    res = PT.generate_protein_topology(pdb, amber_request(structural_water_model="tip3p"), out, "p")
+    assert res.status == OpStatus.SUCCEEDED, ([v.message for v in res.preconditions], res.warnings,
+                                               [c for c in res.checks if not c.passed])
+    checks = {c.name: c.passed for c in res.checks}
+    assert checks["terminal_blocks_realised"] and checks["no_terminus_echo"] and checks["structural_waters_preserved"]
+    assert "-ter" not in res.invocations[0].argv
+    assert res.invocations[0].argv[res.invocations[0].argv.index("-water") + 1] == "tip3p"
+    assert res.termini_source == "terminal_blocks"
+    assert (res.chains[0].start_terminus, res.chains[0].end_terminus) == ("NTYR", "CPHE")
+    assert res.molecules == [["Protein_chain_A", 1], ["SOL", 2]] and res.remainder_atoms == 1
+    assert res.structural_waters == {"A:711": 711, "A:712": 712}
+    gro = read_gro(out / "p.gro")
+    assert gro.resname[-7:] == ["SOL"] * 6 + ["CA"] and gro.atomname[-1] == "CA"
+    top = (out / "p.top").read_text()
+    for inc in ("amber99sb-ildn.ff/tip3p.itp", "amber99sb-ildn.ff/ions.itp"):
+        assert top.count(f'#include "{inc}"') == 1            # pdb2gmx's own include is not repeated
+    itp = (out / "p_Protein_chain_A.itp").read_text()
+    assert "tip3p.itp" not in itp and "ions.itp" not in itp   # the chain ITP stops before the water model
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -267,8 +331,46 @@ def test_r4_insertion_code_residue_numbers_are_parsed(tmp_path):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# R5 — a complete master is extended with the target's water / ion includes
+# R5 + R6 + R1 end to end: native AMBER route, structural Ca2+ and waters kept through ions
 # ═══════════════════════════════════════════════════════════════════════════════
+
+@requires_gmx
+def test_r1_r5_r6_structural_ion_and_waters_survive_assembly_and_ionization(tmp_path):
+    root = project(tmp_path, waters=2)
+    r = execute(root, ExecuteOptions(assemble=AssembleOptions(target=target())))
+    ops = [it.operation for it in r.iterations if it.outcome is not None]
+    assert r.stop_reason == StopReason.CONVERGED, r.message
+    assert ops[:2] == ["GENERATE_PROTEIN_TOPOLOGY", "ASSEMBLE_TOPOLOGY"]
+    assert {"SOLVATE", "ADD_IONS", "VALIDATE_ION_STATE", "GROMPP_PREFLIGHT"} <= set(ops)
+
+    ions = next(it.outcome.result for it in r.iterations if it.operation == "ADD_IONS" and it.outcome)
+    assert ions["request"]["solvent_block"] == "last"
+    assert [b[:2] for b in ions["preserved_water_blocks"]] == [["SOL", 2]]
+    assert next(c for c in ions["checks"] if c["name"] == "non_solvent_atoms_preserved")["passed"]
+    # protein fragment -2 e + structural Ca2+ +2 e: the Ca2+ charge is part of the system charge
+    assert ions["net_charge_before_e"] == 0.0 and ions["net_charge_after_e"] == 0.0
+    assert ions["n_cations"] == ions["n_anions"] > 0                     # salt only, no counterion
+    val = next(it for it in r.iterations if it.operation == "VALIDATE_ION_STATE" and it.outcome)
+    summary = val.outcome.attestations[0]["summary"]
+    assert summary["structural_ions"] == {"CA": 1} and "CA" not in summary["counts"]
+
+    o = reason(root, AssembleOptions(mode="execute", target=target()))
+    res = o.resolution
+    top = res.frontier_topology
+    names = [n for n, _ in top.molecules]
+    assert names[:3] == ["Protein_chain_A", "SOL", "CA"] and names[3] == "SOL" and names[-2:] == ["NA", "CL"]
+    assert top.molecules[1] == ("SOL", 2) and top.molecules[2] == ("CA", 1)
+    comp = res.frontier_comp
+    assert comp.structural_ion_counts() == {"CA": 1} and len(comp.structural_waters) == 2
+    assert "CA" not in comp.bulk_ion_counts
+    # the coordination geometry is the input's (rigid translation only before EM)
+    view = res.frontier_view
+    ca = next(i for i, (rn, an) in enumerate(zip(view.resname, view.atomname)) if rn == "CA" and an == "CA")
+    ow = [i for i, an in enumerate(view.atomname) if an == "OW"][:2]
+    assert all(abs(float(np.linalg.norm(view.coords[i] - view.coords[ca])) - 0.24) < 0.002 for i in ow)
+    assert o.state.facets["ions"].status.value == "satisfied"
+    assert o.state.facets["structural_topology"].status.value == "satisfied"
+
 
 @requires_gmx
 def test_r5_complete_master_is_extended_with_the_target_includes(tmp_path):
@@ -297,3 +399,186 @@ def test_r5_complete_master_is_extended_with_the_target_includes(tmp_path):
     assert o.state.facets["master_topology"].status.value == "satisfied"
     r = execute(root, ExecuteOptions(assemble=AssembleOptions(target=t)))
     assert r.stop_reason == StopReason.CONVERGED, r.message
+
+
+def test_r6_partition_structural_vs_bulk(tmp_path):
+    """Unsolvated: the Ca2+ and its two waters belong to the solute.  A solvated copy (bulk water
+    appended after the solute, one NA after it): without a topology the bulk block is the last run
+    of one water residue name (here SOL after HOH), so the HOH stay structural and NA is bulk.  The
+    Ca2+ before the bulk solvent is structural only on evidence — verified pre-solvation provenance
+    or a solute moleculetype holding it — never by atom order alone (then: bulk, role ambiguous)."""
+    from core.assembly.classify import partition_solvent
+    pdb = complex_pdb(tmp_path / "c.pdb", waters=2)
+    from core.assembly.adapters.structure import read_structure
+    v = read_structure(pdb, "pdb")
+    c = compose(v)
+    assert not c.solvated and c.water_molecules == 0 and c.ions == 0
+    assert c.structural_ion_counts() == {"CA": 1} and len(c.structural_waters) == 2
+    lines = pdb.read_text().splitlines()[:-1]
+    k = 0
+    for x in range(-12, 13, 3):
+        for y in range(-12, 13, 3):
+            for z in range(-12, 13, 3):
+                k += 1
+                lines.append(_het(20000 + k, "OW", "SOL", "W", 1000 + k, np.array([x, y, z]) + 60.0, "O"))
+    lines.append(_het(29999, "NA", "NA", "I", 1, np.array([70.0, 70.0, 70.0]), "NA"))
+    lines.insert(0, "CRYST1   40.000   40.000   40.000  90.00  90.00  90.00 P 1           1")
+    solv = tmp_path / "s.pdb"
+    solv.write_text("\n".join(lines + ["END"]) + "\n")
+    sv = read_structure(solv, "pdb")
+    c = compose(sv)
+    assert c.solvated and c.water_molecules == k and len(c.structural_waters) == 2
+    assert c.structural_ion_counts() == {} and c.bulk_ion_counts == {"CA": 1, "NA": 1}
+    assert [r.resname for r in c.unresolved_ions] == ["CA"] and "role ambiguous" in c.partition_basis
+    ca = next(r for r in sv.residues() if r.resname == "CA")
+    for kw in ({"presolvation_ions": ["CA"], "provenance": "test lineage"},
+               {"solute_blocks": [(0, ca.end)]}):
+        c = partition_solvent(compose(sv), sv, **kw)
+        assert c.structural_ion_counts() == {"CA": 1} and c.bulk_ion_counts == {"NA": 1}, kw
+        assert not c.unresolved_ions and len(c.structural_waters) == 2
+    # provenance that does not match the frontier's ions is not applied
+    c = partition_solvent(compose(sv), sv, presolvation_ions=["ZN"])
+    assert [r.resname for r in c.unresolved_ions] == ["CA"] and "provenance not applied" in c.partition_basis
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# R6 outside the 3PTB layout: roles are never inferred from atom order or one stray water
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _gmx(root: Path, args: list[str], stdin: str = "") -> None:
+    import subprocess
+    p = subprocess.run(["gmx", *args], cwd=root, input=stdin, capture_output=True, text=True)
+    assert p.returncode == 0, (args, p.stderr[-1500:])
+
+
+def external_ions_before_water(tmp_path: Path) -> Path:
+    """An externally prepared, neutralized + 0.15 M system written in the CHARMM-GUI order: protein,
+    bulk NA, bulk CL, then the water block.  No SimForge workspace, hence no assembly provenance."""
+    root = tmp_path / "ext"
+    root.mkdir()
+    (root / "p.pdb").write_text("\n".join(with_ter(atoms("single_his.pdb"))) + "\nEND\n")
+    _gmx(root, ["pdb2gmx", "-f", "p.pdb", "-o", "p.gro", "-p", "topol.top", "-i", "posre.itp",
+                "-ff", "amber99sb-ildn", "-water", "tip3p", "-ignh", "-his"], "1\n")
+    _gmx(root, ["editconf", "-f", "p.gro", "-o", "box.gro", "-d", "1.0", "-bt", "cubic"])
+    _gmx(root, ["solvate", "-cp", "box.gro", "-cs", "spc216.gro", "-o", "solv.gro", "-p", "topol.top"])
+    (root / "ions.mdp").write_text(IONS_MDP)
+    # exactly the one expected warning before ionization (Ewald with a net charge), as add_ions' policy
+    _gmx(root, ["grompp", "-f", "ions.mdp", "-c", "solv.gro", "-p", "topol.top", "-o", "ions.tpr", "-maxwarn", "1"])
+    _gmx(root, ["genion", "-s", "ions.tpr", "-o", "ionized.gro", "-p", "topol.top", "-pname", "NA", "-nname", "CL",
+                "-neutral", "-conc", "0.15", "-seed", "2026"], "SOL\n")
+    lines = (root / "ionized.gro").read_text().splitlines()
+    n = int(lines[1].strip())
+    body = lines[2:2 + n]
+    prot = [l for l in body if l[5:10].strip() not in ("SOL", "NA", "CL")]
+    reordered = prot + [l for l in body if l[5:10].strip() == "NA"] + [l for l in body if l[5:10].strip() == "CL"] \
+        + [l for l in body if l[5:10].strip() == "SOL"]
+    (root / "system.gro").write_text("\n".join([lines[0], lines[1], *reordered, lines[2 + n]]) + "\n")
+    top = (root / "topol.top").read_text()
+    head, mols = top.split("[ molecules ]")
+    entries = [l.split() for l in mols.splitlines() if l.strip() and not l.strip().startswith(";")]
+    order = [e for e in entries if e[0] not in ("SOL", "NA", "CL")] + [e for e in entries if e[0] == "NA"] \
+        + [e for e in entries if e[0] == "CL"] + [e for e in entries if e[0] == "SOL"]
+    (root / "topol.top").write_text(head + "[ molecules ]\n" + "".join(f"{a:<20s}{b}\n" for a, b in order))
+    for f in ("p.pdb", "p.gro", "box.gro", "solv.gro", "ions.tpr", "ionized.gro", "mdout.mdp"):
+        (root / f).unlink(missing_ok=True)
+    for f in root.glob("#*"):
+        f.unlink()
+    (root / "em.mdp").write_text(EM_MDP)
+    return root
+
+
+@requires_gmx
+def test_r6_bulk_ions_before_the_water_block_are_not_reionized(tmp_path):
+    """Atom order alone never makes an ion structural: without assembly provenance (or a solute
+    moleculetype holding it) an ion of a solvated frontier stays bulk electrolyte, the ambiguity is
+    reported, and the normal CLI validates the ion state instead of running genion a second time."""
+    root = external_ions_before_water(tmp_path)
+    t = target(protein_topology=None)
+    o = reason(root, AssembleOptions(target=t))
+    comp = o.resolution.frontier_comp
+    assert comp.solvated and not comp.structural_ions
+    assert set(comp.bulk_ion_counts) == {"NA", "CL"} and sum(comp.bulk_ion_counts.values()) > 2
+    assert comp.unresolved_ions and {r.resname for r in comp.unresolved_ions} == {"NA", "CL"}
+    assert "ADD_IONS" not in [op.operation for op in o.manifest.plan.operations]
+    ions = o.state.facets["ions"]
+    assert ions.status.value == "unknown" and "role" in ions.detail and "ADD_IONS" in ions.detail
+    assert any("ion role ambiguous" in w for w in o.state.warnings)
+
+    r = execute(root, ExecuteOptions(assemble=AssembleOptions(target=t)))
+    ops = [it.operation for it in r.iterations if it.outcome is not None]
+    assert r.stop_reason == StopReason.CONVERGED, r.message
+    assert "ADD_IONS" not in ops and "VALIDATE_ION_STATE" in ops
+    val = next(it for it in r.iterations if it.operation == "VALIDATE_ION_STATE" and it.outcome)
+    summary = val.outcome.attestations[0]["summary"]
+    assert summary["structural_ions"] == {} and set(summary["counts"]) == {"NA", "CL"}
+
+
+def _far_water_project(tmp_path: Path) -> Path:
+    """3PTB layout (CA + its two waters) plus HOH A 800, a retained crystallographic water 0.8 nm
+    beyond every solute atom (farther than the 0.35 nm first-shell contact)."""
+    root = project(tmp_path, waters=2)
+    pdb = root / "complex.pdb"
+    lines = pdb.read_text().splitlines()
+    xyz = np.array([_xyz(l) for l in lines if l.startswith(("ATOM", "HETATM"))])
+    far = xyz.max(0) + np.array([8.0, 0.0, 0.0])
+    lines.insert(lines.index("END"), _het(9010, "O", "HOH", "A", 800, far, "O"))
+    pdb.write_text("\n".join(lines) + "\n")
+    return root
+
+
+def test_r6_unbound_crystal_water_does_not_suppress_solvation(tmp_path):
+    """A hydrogen-free (experimental) water is never bulk solvent, however far from the solute."""
+    root = _far_water_project(tmp_path)
+    from core.assembly.adapters.structure import read_structure
+    c = compose(read_structure(root / "complex.pdb", "pdb"))
+    assert not c.solvated and c.water_molecules == 0 and len(c.structural_waters) == 3
+    assert not c.solvent_role_ambiguity
+    o = reason(root, AssembleOptions(target=target()))
+    assert o.state.facets["solvent"].status.value == "absent"
+    assert "SOLVATE" in [op.operation for op in o.manifest.plan.operations]
+
+
+@requires_gmx
+def test_r6_unbound_crystal_water_is_solvated_end_to_end(tmp_path):
+    """pdb2gmx gives the far water its hydrogens; the verified GENERATE_PROTEIN_TOPOLOGY provenance
+    keeps it structural, so SOLVATE still runs and genion leaves all three crystal waters alone."""
+    root = _far_water_project(tmp_path)
+    r = execute(root, ExecuteOptions(assemble=AssembleOptions(target=target())))
+    ops = [it.operation for it in r.iterations if it.outcome is not None]
+    assert r.stop_reason == StopReason.CONVERGED, r.message
+    assert ops[0] == "GENERATE_PROTEIN_TOPOLOGY" and "SOLVATE" in ops and "ADD_IONS" in ops
+    ions = next(it.outcome.result for it in r.iterations if it.operation == "ADD_IONS" and it.outcome)
+    assert [b[:2] for b in ions["preserved_water_blocks"]] == [["SOL", 3]]
+    comp = reason(root, AssembleOptions(mode="execute", target=target())).resolution.frontier_comp
+    assert len(comp.structural_waters) == 3 and comp.structural_ion_counts() == {"CA": 1}
+    assert not comp.unresolved_ions and not comp.solvent_role_ambiguity
+
+
+def test_r6_sparse_unidentified_water_reading_is_reported(tmp_path):
+    """Complete (hydrogenated) sparse water with no role evidence keeps the legacy bulk reading, but
+    the ambiguity — which decides whether SOLVATE runs — is reported explicitly."""
+    root = _far_water_project(tmp_path)
+    pdb = root / "complex.pdb"
+    lines = pdb.read_text().splitlines()
+    o = next(l for l in lines if l[17:20] == "HOH" and int(l[22:26]) == 800)
+    ox = _xyz(o)
+    k = lines.index(o)
+    lines[k + 1:k + 1] = [_het(9011, "H1", "HOH", "A", 800, ox + [0.957, 0, 0], "H"),
+                          _het(9012, "H2", "HOH", "A", 800, ox + [-0.24, 0.927, 0], "H")]
+    pdb.write_text("\n".join(lines) + "\n")
+    from core.assembly.adapters.structure import read_structure
+    c = compose(read_structure(pdb, "pdb"))
+    assert c.solvated and "solvent role ambiguous" in c.solvent_role_ambiguity
+    o = reason(root, AssembleOptions(target=target()))
+    assert any("solvent role ambiguous" in w for w in o.state.warnings)
+    assert "solvent role ambiguous" in o.state.facets["solvent"].detail
+
+
+def test_r6_placeholder_cryst1_does_not_make_crystal_water_bulk(tmp_path):
+    """A placeholder CRYST1 (1 A cell, written by many tools) is not a simulation box: it cannot
+    turn two crystallographic waters into a 'dense' bulk solvent."""
+    pdb = complex_pdb(tmp_path / "c.pdb", waters=2)
+    pdb.write_text("CRYST1    1.000    1.000    1.000  90.00  90.00  90.00 P 1           1\n" + pdb.read_text())
+    from core.assembly.adapters.structure import read_structure
+    c = compose(read_structure(pdb, "pdb"))
+    assert not c.solvated and len(c.structural_waters) == 2 and c.structural_ion_counts() == {"CA": 1}

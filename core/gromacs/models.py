@@ -106,6 +106,11 @@ class IonRequest(BaseModel):
     target_concentration_molar: Optional[float] = None
     seed: int
     mdp: Optional[str] = None
+    #: which water [ molecules ] block genion may replace.  "only": the topology must hold exactly
+    #: one (unchanged behaviour).  "last": the bulk solvent is the LAST water block (the one
+    #: solvation appended; genion -p updates the last line of that moleculetype); every earlier
+    #: water block (structural / crystallographic water) is preserved atom for atom.
+    solvent_block: Literal["only", "last"] = "only"
 
     @model_validator(mode="after")
     def _consistent(self) -> "IonRequest":
@@ -182,6 +187,8 @@ class AddIonsResult(OperationResult):
     solvent_before: Optional[int] = None
     solvent_after: Optional[int] = None
     replaced_solvent_indices: list[int] = Field(default_factory=list)   # 0-based, within the input solvent block
+    #: water blocks genion was not allowed to touch ([moleculetype, count, first atom, last atom])
+    preserved_water_blocks: list[list] = Field(default_factory=list)
     net_charge_before_e: Optional[float] = None
     net_charge_after_e: Optional[float] = None
     box_volume_nm3: Optional[float] = None
@@ -204,7 +211,8 @@ class ProteinTopologyRequest(BaseModel):
     * ``forcefield``           ``-ff`` name; ``forcefield_dir`` = the ``<name>.ff`` directory used
                                (a project directory is linked into the staging working directory,
                                which pdb2gmx searches first)
-    * water                    always ``-water none`` (solvent belongs to the assembly target)
+    * water                    ``-water none`` unless the structure holds structural waters
+                               (``structural_water_model``, from the assembly target's solvent model)
     * ``hydrogens``            preserve (no ``-ignh``; input H must match the RTP) | rebuild (``-ignh``)
     * ``altloc``               None (none present) | "highest_occupancy" | a location letter
     * ``termini``              charged | neutral | explicit (``terminus_choices``: chain -> (start, end)
@@ -234,6 +242,10 @@ class ProteinTopologyRequest(BaseModel):
     disulfide_pairs: list[tuple[str, str]] = Field(default_factory=list)
     posre: bool
     extra_includes: list[str] = Field(default_factory=list)
+    #: water model (``-water``) for structural water residues of the input (e.g. crystallographic
+    #: waters kept beside the protein): pdb2gmx builds their hydrogens with this model.  Required
+    #: exactly when the structure holds water; None otherwise (``-water none``).
+    structural_water_model: Optional[str] = None
     #: Output/promotion role only — never a molecular-science choice: it must not change the
     #: generated protein chemistry or any pdb2gmx decision (same command, same stdin, same checks).
     #: True: the validated pdb2gmx master is promoted as the system master (no master exists yet).
@@ -273,6 +285,8 @@ class ProteinTopologyResult(OperationResult):
     hydrogens_out: Optional[int] = None
     heavy_atoms: Optional[int] = None
     remainder_atoms: int = 0
+    #: structural waters processed by pdb2gmx: input residue key -> output residue number
+    structural_waters: dict[str, int] = Field(default_factory=dict)
     #: termini source: "termini_database" (.tdb menu, answered via -ter) or "terminal_blocks"
     #: (.r2b N-/C-terminal building blocks; pdb2gmx asks and echoes nothing, verified from atoms)
     termini_source: Optional[str] = None

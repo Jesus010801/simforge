@@ -382,6 +382,11 @@ class AddIonsBinding(Binding):
         request = {"cation": p["cation"], "anion": p["anion"], "neutralize": p["neutralize"],
                    "target_concentration_molar": p["concentration_M"] or None, "seed": p["seed"],
                    "mdp": p["mdp"], "concentration_basis": p["concentration_basis"]}
+        comp = ctx.observation.resolution.frontier_comp
+        if comp is not None and comp.structural_waters:
+            # structural (e.g. crystallographic) water precedes the bulk solvent: genion may replace
+            # only the bulk block — the last water [ molecules ] block
+            request["solvent_block"] = "last"
         key = call_key(self.operation, request, {r: sha256_file(x) or "" for r, x in inputs.items()})
         return BoundCall(operation=self.operation, request=request, inputs=inputs, key=key,
                          outputs=_outputs(ctx, self.operation, key), data={"mdp": mdp})
@@ -396,7 +401,7 @@ class AddIonsBinding(Binding):
         mdp = call.data["mdp"]
         req = IonRequest(cation=r["cation"], anion=r["anion"], neutralize=r["neutralize"],
                          target_concentration_molar=r["target_concentration_molar"], seed=r["seed"],
-                         mdp=str(mdp) if mdp else None)
+                         mdp=str(mdp) if mdp else None, solvent_block=r.get("solvent_block", "only"))
         res = add_ions(call.inputs["coordinates"], top, call.outputs["coordinates"], call.outputs["topology"], req,
                        reuse=True)
         return _outcome(ctx, res)
@@ -428,20 +433,34 @@ class ValidateIonStateBinding(Binding):
             return OperationOutcome(status=OpStatus.FAILED, changed=False,
                                     message="ion state cannot be validated: the frontier topology does not "
                                             "reproduce the coordinates")
-        q = net_charge(topo, al.blocks)
+        q = net_charge(topo, al.blocks)                 # the whole system, structural ions included
+        comp = res.frontier_comp
+        # structural ions (part of the solute) as the composition established them — never by atom
+        # order alone: their charge is in q, never bulk electrolyte
+        struct_at = sorted(r.start for r in comp.structural_ions) if comp is not None else []
         counts: dict[str, int] = {}
         charges: dict[str, float] = {}
-        for name, n in topo.molecules:
-            mt = topo.moleculetype(name)
-            if mt is not None and moleculetype_kind(mt) == "ions":
-                counts[name] = counts.get(name, 0) + n
-                charges[name] = round(mt.total_charge, 4)
+        structural: dict[str, int] = {}
+        for b in al.blocks:
+            mt = topo.moleculetype(b.moleculetype)
+            if mt is None or moleculetype_kind(mt) != "ions":
+                continue
+            n_struct = sum(1 for a in struct_at if b.start <= a < b.end)
+            if n_struct:
+                structural[b.moleculetype] = structural.get(b.moleculetype, 0) + n_struct
+            if b.matched_count > n_struct:
+                counts[b.moleculetype] = counts.get(b.moleculetype, 0) + b.matched_count - n_struct
+                charges[b.moleculetype] = round(mt.total_charge, 4)
         ok, checks = ion_conformance(q, counts, charges, C.box_volume_nm3(view), t)
         n_cat, n_an = counts.get(t.cation, 0), counts.get(t.anion, 0)
         att = make_attestation(ctx.frontier, "ions", FacetStatus.SATISFIED if ok else FacetStatus.INCONSISTENT,
                                validator="core.assembly_execution.ion_conformance/1",
                                request={"target_ions": t.model_dump(mode="json", exclude={"seed", "mdp"})},
-                               summary={"counts": counts, "cation": n_cat, "anion": n_an, "checks": checks,
+                               summary={"counts": counts, "structural_ions": structural,
+                                        "unresolved_ions": [[r.resname, r.resnum, r.start + 1]
+                                                            for r in (comp.unresolved_ions if comp else [])],
+                                        "cation": n_cat,
+                                        "anion": n_an, "checks": checks,
                                         "net_charge_e": checks["net_charge"].get("value_e"),
                                         "net_charge_residual_e": checks["net_charge"].get("residual_e")})
         return OperationOutcome(status=OpStatus.SUCCEEDED, changed=False, attestations=[att.model_dump(mode="json")],

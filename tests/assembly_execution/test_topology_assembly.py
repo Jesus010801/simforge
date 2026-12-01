@@ -223,7 +223,7 @@ def test_verified_relationship_wins_over_equivalent_alternative(tmp_path):
     even though an equivalent definition would come first in name order."""
     root = membrane_project(tmp_path)
     run(root, max_operations=1)                                                     # GENERATE only
-    gen = next((root / ART).glob("generate-protein-topology-*_Protein_chain_A.itp"))
+    gen = next(p for p in (root / ART).glob("generate-protein-topology-*_Protein_chain_A.itp") if "_posre_" not in p.name)
     _alias(gen, root, "Protein_aaa")                                                # equivalent, sorts first
     r = run(root, max_operations=1)
     assert ops(r) == ["ASSEMBLE_TOPOLOGY"], r.message
@@ -243,7 +243,7 @@ def _unrelated_copy(tmp_path) -> tuple[Path, Path]:
         shutil.copy(src / f, root / f)
     gro = next((src / ART).glob("generate-protein-topology-*.gro"))
     shutil.copy(gro, root / "system.gro")
-    itp = next((src / ART).glob("generate-protein-topology-*_Protein_chain_A.itp"))
+    itp = next(p for p in (src / ART).glob("generate-protein-topology-*_Protein_chain_A.itp") if "_posre_" not in p.name)
     return root, _alias(itp, root, "Protein_chain_A")
 
 

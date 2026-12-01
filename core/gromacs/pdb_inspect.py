@@ -308,14 +308,17 @@ class Chain:
 @dataclass
 class Layout:
     protein: list[int]               # residue indices (in file order)
-    remainder: list[int]
-    contiguous: bool                 # [protein][remainder]
+    remainder: list[int]             # non-protein, non-water residues (copied unchanged)
+    contiguous: bool                 # [protein][non-protein tail]
     problems: list[str] = field(default_factory=list)
+    #: structural (e.g. crystallographic) water residues of the non-protein tail: they need
+    #: hydrogens, so they go through pdb2gmx with the target water model
+    waters: list[int] = field(default_factory=list)
 
 
 def classify_layout(st: PdbStructure, ff: ForceFieldLibrary, keep: Optional[set[int]] = None) -> Layout:
     from analysis.campaign.structure.residue_classes import classify_resname
-    prot, rest = [], []
+    prot, rest, waters = [], [], []
     for k, r in enumerate(st.residues):
         if keep is not None and not any(i in keep for i in r.atoms):
             continue
@@ -327,11 +330,17 @@ def classify_layout(st: PdbStructure, ff: ForceFieldLibrary, keep: Optional[set[
         cls = classify_resname(r.resname)
         is_protein = cls not in ("ion", "water") and (
             ff.building_block(r.resname) in ff.protein_blocks or cls == "amino_acid")
-        (prot if is_protein else rest).append(k)
-    order = sorted(prot + rest)
-    first_rest = next((j for j, k in enumerate(order) if k in rest), len(order))
-    contiguous = all(k in prot for k in order[:first_rest]) and all(k in rest for k in order[first_rest:])
-    lay = Layout(prot, rest, contiguous)
+        if is_protein:
+            prot.append(k)
+        elif cls == "water":
+            waters.append(k)
+        else:
+            rest.append(k)
+    order = sorted(prot + rest + waters)
+    pset = set(prot)
+    first_rest = next((j for j, k in enumerate(order) if k not in pset), len(order))
+    contiguous = all(k in pset for k in order[:first_rest]) and all(k not in pset for k in order[first_rest:])
+    lay = Layout(prot, rest, contiguous, waters=waters)
     if not contiguous:
         lay.problems.append("protein and non-protein residues are interleaved")
     return lay

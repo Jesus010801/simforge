@@ -210,6 +210,26 @@ class GenerateProteinTopologyBinding(Binding):
                     extra.append(value)                         # library-relative (e.g. oplsaa.ff/spce.itp)
                 else:
                     decisions.append(parameter_decision(fld, f"{value!r} does not exist"))
+        water_model = None
+        if plan.layout is not None and plan.layout.waters:
+            # Structural waters need hydrogens: pdb2gmx builds them with -water <model> and then
+            # includes <ff>/<model>.itp itself.  The model is the target's water definition
+            # (solvent.water_include, a file of this force field), never guessed; one water model
+            # describes structural and bulk water.
+            inc = tgt.solvent.water_include
+            if not inc:
+                decisions.append(parameter_decision(
+                    "solvent.water_include", f"{len(plan.layout.waters)} structural water residue(s) in the input "
+                    "need hydrogens from a water model: which water include of the force field?"))
+            elif Path(inc).parent.as_posix() != f"{ff_name}.ff" or not (Path(ff_dir) / Path(inc).name).is_file():
+                return Stop(StopReason.PRECONDITION_FAILED, f"{self.operation}: structural waters are built by "
+                            f"pdb2gmx with a water model of {ff_name}.ff, but solvent.water_include {inc!r} is "
+                            "not one of its files; one water model describes structural and bulk water")
+            else:
+                water_model = Path(inc).stem
+                if tgt.solvent.water_model and tgt.solvent.water_model != water_model:
+                    return Stop(StopReason.PRECONDITION_FAILED, f"{self.operation}: solvent.water_model "
+                                f"{tgt.solvent.water_model!r} disagrees with solvent.water_include {inc!r}")
         if decisions:
             return _decide(self.operation, *decisions)
         req = ProteinTopologyRequest(
@@ -218,7 +238,7 @@ class GenerateProteinTopologyBinding(Binding):
             histidine_states=dict(t.histidine_states), titratable=tit_policy,
             titratable_states=dict(t.titratable_states), disulfides=ss_policy,
             disulfide_pairs=[tuple(p) for p in t.disulfide_pairs], posre=bool(t.posre), extra_includes=extra,
-            system_master=master is None)
+            system_master=master is None, structural_water_model=water_model)
         bad = request_violations(plan, req)
         if bad:
             return _decide(self.operation, *[parameter_decision(f"protein_topology.{v.field}", v.message)
@@ -244,7 +264,7 @@ class GenerateProteinTopologyBinding(Binding):
         out = _outcome(ctx, res)
         chains = ", ".join(f"{c.chain}:{c.moleculetype}({c.start_terminus}/{c.end_terminus})" for c in res.chains)
         out.message = (f"{res.forcefield} [{call.data['forcefield_evidence']}]; {call.data['mode']}; chains {chains}; "
-                       f"termini from {res.termini_source}; "
+                       f"termini from {res.termini_source}; structural waters {len(res.structural_waters)}; "
                        f"histidines {res.histidines}; disulfides {res.disulfides}; net charge {res.net_charge_e}; "
                        + out.message).strip("; ")
         return out
