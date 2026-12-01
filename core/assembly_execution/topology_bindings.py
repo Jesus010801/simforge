@@ -80,8 +80,33 @@ def _forcefield_context(res, master) -> Union[Path, str]:
         return dirs[0]
     if not dirs and len(res.forcefields) == 1:
         return Path(_abspath(res, next(iter(res.forcefields)))).resolve()
+    if not dirs and not res.forcefields and res.installed_forcefield is not None:
+        return Path(res.installed_forcefield.path).resolve()
     return (f"{len(dirs) or len(res.forcefields)} force-field contexts in the project; the composed "
             "system's force field is ambiguous")
+
+
+def _target_include_candidates(ctx, res, master) -> list:
+    """The target's explicit water / ion includes as first-class component definitions (e.g. the
+    force field's ions.itp describing a structural Ca2+), unless the master already includes them."""
+    from core.assembly.adapters.topology import parse_topology
+    from core.assembly.component_assembly import Candidate
+    t = _target(ctx)
+    if t.solvent.mode != "explicit":
+        return []
+    data = gromacs_data_prefix()
+    master_files = {Path(f).resolve() for f in (master.files_read if master is not None else [])}
+    out = []
+    for spec in (t.ions.include, t.solvent.water_include):
+        if not spec:
+            continue
+        path = next(((Path(b) / spec).resolve() for b in (ctx.root, data) if b and (Path(b) / spec).is_file()), None)
+        if path is None or path in master_files:
+            continue
+        for mt in parse_topology(path, data_dir=data).moleculetypes:
+            if Path(mt.source).resolve() == path:
+                out.append(Candidate(mt, path, False, None))
+    return out
 
 
 class AssembleTopologyBinding(Binding):
@@ -106,6 +131,9 @@ class AssembleTopologyBinding(Binding):
                 return stop
         # ── tiling (answered component Decisions restrict the candidates) ──
         cands = component_candidates(res, master)
+        have = {(c.mt.name, str(Path(c.source).resolve())) for c in cands}
+        cands += [c for c in _target_include_candidates(ctx, res, master)
+                  if (c.mt.name, str(Path(c.source).resolve())) not in have]
         for dec in res.decisions:
             if dec.id.startswith("component_topology:") and dec.resolved_key:
                 drop = {o.key for o in dec.options} - {dec.resolved_key}
@@ -135,7 +163,10 @@ class AssembleTopologyBinding(Binding):
         ff = _forcefield_context(res, master)
         if isinstance(ff, str):
             return _decide(self.operation, parameter_decision("forcefield", ff))
-        new_sources = tiling.new_sources
+        master_files = {Path(f).resolve() for f in (master.files_read if master is not None else [])}
+        # a definition the master already includes (e.g. the force field's ions.itp holding CA) is
+        # declared in [ molecules ] but never included a second time
+        new_sources = [p for p in tiling.new_sources if Path(p).resolve() not in master_files]
         for src in new_sources:
             own = {Path(d).resolve() for d in parse_topology(src).forcefield_dirs}
             produced = _producer_forcefield(res, src)
@@ -147,7 +178,6 @@ class AssembleTopologyBinding(Binding):
         # ── atomtypes and companions ────────────────────────────────────
         base = master if master is not None else parse_topology(ff / "forcefield.itp")
         base_types = dict(base.atomtypes)
-        master_files = {Path(f).resolve() for f in (master.files_read if master is not None else [])}
         by_path = _aid_by_path(res)
         companions: list[Path] = []
         used_blocks = {b.name for b in tiling.blocks if not b.from_master}
@@ -176,15 +206,27 @@ class AssembleTopologyBinding(Binding):
         # ── solvent / ion definitions (compose only, explicit target) ────
         art = ctx.workspace.artifacts.resolve()
 
+        data = gromacs_data_prefix()
+
         def rel(p: Path) -> str:
-            return Path(os.path.relpath(Path(p).resolve(), art)).as_posix()
+            p = Path(p).resolve()
+            if data is not None and p.is_relative_to(Path(data).resolve()):
+                return p.relative_to(Path(data).resolve()).as_posix()      # library-relative, as grompp resolves it
+            return Path(os.path.relpath(p, art)).as_posix()
 
         extra: list[Path] = []
-        if master is None and _target(ctx).solvent.mode == "explicit":
+        if _target(ctx).solvent.mode == "explicit":
             t = _target(ctx)
             decisions = []
-            for fld, value, what in (("solvent.water_include", t.solvent.water_include, "water model"),
-                                     ("ions.include", t.ions.include, "ion definitions")):
+            needed = (("solvent.water_include", t.solvent.water_include, "water model"),
+                      ("ions.include", t.ions.include, "ion definitions"))
+            if master is not None:
+                # extending: only what the master lacks for the target (never a second definition)
+                from core.assembly.state import TargetOptions, _missing_definitions
+                lacking = {f for f, _ in _missing_definitions(res, master, res.frontier_comp,
+                                                               TargetOptions.from_target(t))}
+                needed = tuple(x for x in needed if x[0] in lacking)
+            for fld, value, what in needed:
                 if not value:
                     decisions.append(parameter_decision(fld, f"which {what} include does the composed master "
                                                         "topology need (path relative to the project root)?"))
@@ -196,13 +238,15 @@ class AssembleTopologyBinding(Binding):
                     decisions.append(parameter_decision(fld, f"{value!r} does not exist"))
             if decisions:
                 return _decide(self.operation, *decisions)
+            extra = [p for p in extra if p not in master_files]
+            new_sources = [p for p in new_sources if p not in extra]      # one include per file
         from core.topology_ops.assemble import AssembleMasterRequest
         mode = "extend_existing_master" if master is not None else "compose_from_components"
         req = AssembleMasterRequest(
             mode=mode, atomtype_includes=[rel(p) for p in companions],
             moleculetype_includes=[rel(p) for p in new_sources], molecules=tiling.molecules,
             forcefield_include=None if master is not None else rel(ff / "forcefield.itp"),
-            solvent_ion_includes=[rel(p) for p in extra] if master is None else [],
+            solvent_ion_includes=[rel(p) for p in extra],
             component_assignments=[{**x, **({"topology": rel(Path(x["topology"]))} if "topology" in x else {})}
                                    for x in tiling.relationship_assignments + tiling.equivalent_choices])
         inputs = {"coordinates": gro, **({"master_topology": master_path} if master_path else {}),

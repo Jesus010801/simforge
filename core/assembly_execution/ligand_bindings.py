@@ -59,11 +59,15 @@ def _one_pending(ctx: ExecutionContext, op: str):
 
 
 def _forcefield_dir(res) -> Union[Path, str]:
+    from core.assembly.resolve import system_forcefield
     topo = res.frontier_topology
     if topo is not None and len(topo.forcefield_dirs) == 1:
         return Path(topo.forcefield_dirs[0])
     if topo is None and len(res.forcefields) == 1:
         return _abspath(res, next(iter(res.forcefields)))
+    if topo is None and not res.forcefields:
+        d, _, why = system_forcefield(res)
+        return d if d is not None else f"{why}; the component's reference force field is unknown"
     return (f"{len(topo.forcefield_dirs) if topo is not None else len(res.forcefields)} force-field contexts; "
             "the component's reference force field is ambiguous")
 

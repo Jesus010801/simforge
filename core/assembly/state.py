@@ -47,6 +47,12 @@ class TargetOptions:
     #: the target states ionic requirements (species / concentration): ions present
     #: with a neutral system are UNKNOWN until validated against that target
     ions_validation_required: bool = False
+    #: explicit solvent / ion definition includes of the target (paths relative to the project
+    #: root or the GROMACS library) and the bulk ion species
+    water_include: Optional[str] = None
+    ions_include: Optional[str] = None
+    cation: Optional[str] = None
+    anion: Optional[str] = None
 
     @classmethod
     def from_target(cls, target) -> "TargetOptions":
@@ -61,7 +67,10 @@ class TargetOptions:
                    box_normal_length_nm=target.box.normal_length_nm,
                    box_normal_padding_nm=target.box.normal_padding_nm,
                    expected_forcefield=target.forcefield,
-                   ions_validation_required=target.ions.explicit)
+                   ions_validation_required=target.ions.explicit,
+                   water_include=target.solvent.water_include if target.solvent.mode == "explicit" else None,
+                   ions_include=target.ions.include if target.solvent.mode == "explicit" else None,
+                   cation=target.ions.cation, anion=target.ions.anion)
 
 
 def _f(name, status, detail="", evidence=None) -> Facet:
@@ -311,7 +320,16 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
     _atomtype_facet(res, st)
 
     # master topology / sync / validation
-    if topo is not None and al is not None and al.mode == "declared" and not al.uncovered:
+    lacking = [m for _, m in _missing_definitions(res, topo, comp, target)] if topo is not None else []
+    if topo is not None and al is not None and al.mode == "declared" and not al.uncovered and lacking:
+        # the master reproduces the coordinates but cannot describe what the target adds next:
+        # extending it with the target's explicit includes is ASSEMBLE_TOPOLOGY's job
+        F["master_topology"] = _f("master_topology", A, f"{res.record(res.frontier.topology).path} covers every "
+                                  "frontier residue but lacks the target's " + "; ".join(lacking))
+        F["topology_synchronized"] = _f("topology_synchronized", S if al.consistent else I,
+                                        "[ molecules ] reproduces the coordinates" if al.consistent else "count drift")
+        F["topology_validated"] = _f("topology_validated", A, "master incomplete for the target: " + "; ".join(lacking))
+    elif topo is not None and al is not None and al.mode == "declared" and not al.uncovered:
         F["master_topology"] = _f("master_topology", S, f"{res.record(res.frontier.topology).path} covers "
                                   "every frontier residue", [_ev("topology_alignment", al.detail)])
         if al.consistent:
@@ -416,6 +434,21 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
     return st
 
 
+def _missing_definitions(res: Resolution, topo, comp, target: TargetOptions) -> list[tuple[str, str]]:
+    """(target field, explanation) for each explicit target include a (complete) master still
+    lacks: the water model before solvation, the bulk ion species before ionization."""
+    out = []
+    kinds = {mt.name: moleculetype_kind(mt) for mt in topo.moleculetypes}
+    if target.solvent_required and target.water_include and not comp.water_molecules \
+            and "water" not in kinds.values():
+        out.append(("solvent.water_include", f"water model (solvent.water_include {target.water_include!r}: no "
+                    "water moleculetype defined)"))
+    undefined = [x for x in (target.cation, target.anion) if x and x not in kinds]
+    if target.solvent_required and target.ions_include and not comp.ions and undefined:
+        out.append(("ions.include", f"ion definitions (ions.include {target.ions_include!r}: {undefined} undefined)"))
+    return out
+
+
 def _complete_geometry(lr, view) -> bool:
     """The frontier residue carries exactly the accepted moleculetype's atom sequence."""
     mt = lr.accepted_moleculetype
@@ -441,16 +474,14 @@ def _atomtype_facet(res: Resolution, st: MolecularState) -> None:
             F["atomtype_namespace"] = _f("atomtype_namespace", NA, "no ligand parameterization to integrate")
         return
     # reference atomtypes: the force field the system already uses
+    from core.assembly.resolve import system_forcefield
     if topo is not None:
         ref, src = topo.atomtypes, res.record(res.frontier.topology).path
-    elif len(res.forcefields) == 1:
-        aid, ff = next(iter(res.forcefields.items()))
-        ref, src = ff.atomtypes, res.record(aid).path
     else:
-        F["atomtype_namespace"] = _f("atomtype_namespace", U,
-                                     f"{len(res.forcefields)} force-field directories found; cannot tell "
-                                     "which one the system uses")
-        return
+        _, ref, src = system_forcefield(res)
+        if ref is None:
+            F["atomtype_namespace"] = _f("atomtype_namespace", U, src)
+            return
     collisions, benign, notes, ev = [], [], [], []
     for lr in pending:
         t = res.topologies[lr.accepted_artifact]

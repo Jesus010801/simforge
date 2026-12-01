@@ -106,7 +106,16 @@ def _resolve(root: Path, options: AssembleOptions, decisions: dict[str, str], li
                                          pose_transfer_threshold_nm=options.pose_transfer_threshold_nm,
                                          decisions=dict(decisions), lineage=lineage,
                                          requested_ligand=(options.target.ligand.moleculetype_name
-                                                           if options.target else None)))
+                                                           if options.target else None),
+                                         target_forcefield=_target_forcefield(options.target)))
+
+
+def _target_forcefield(target) -> Optional[str]:
+    """The force field the target names, when its statements agree (None otherwise)."""
+    if target is None:
+        return None
+    names = {n.removesuffix(".ff") for n in (target.forcefield, target.protein_topology.forcefield) if n}
+    return next(iter(names)) if len(names) == 1 else None
 
 
 def reason(root: Path, options: Optional[AssembleOptions] = None, *,

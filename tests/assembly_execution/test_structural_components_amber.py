@@ -1,10 +1,12 @@
-"""Regressions for the AMBER PDB-handling blockers the 3PTB external validation exposed.
+"""Regressions for the blockers the 3PTB external validation exposed (AMBER route, structural Ca2+).
 
 One test (or group) per reproducer of the 3PTB evidence archive (07_reproducers):
 
 * R2  AMBER's termini databases are empty: termini are the .r2b terminal building blocks, with no
       prompt and no echo (charged -> StopIteration; explicit "None" -> prompt mismatch before)
+* R3  library force field + ligand with inline atomtypes + no master: atomtype namespace unknown
 * R4  [ atoms ] residue numbers carrying an insertion code ("184A") were dropped by the parser
+* R5  extending an existing master ignored the target's water / ion includes
 
 The inputs are synthetic (a tracked 11-residue fragment, a Ca2+ placed on its Asp carboxylate and
 two waters coordinating it), built here so no untracked fixture is needed.
@@ -169,6 +171,84 @@ def test_r2_amber_generation_uses_terminal_blocks(tmp_path):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# R3 — ligand atomtypes resolve against the installed force field the target names
+# ═══════════════════════════════════════════════════════════════════════════════
+
+BEN_ITP = """[ atomtypes ]
+ nv  nv  0.00000  0.00000  A  3.36813e-01  4.68608e-01
+ ce  ce  0.00000  0.00000  A  3.31521e-01  4.13379e-01
+ ca  ca  0.00000  0.00000  A  3.31521e-01  4.13379e-01
+ hn  hn  0.00000  0.00000  A  1.10650e-01  4.18400e-02
+ ha  ha  0.00000  0.00000  A  2.62548e-01  6.73624e-02
+
+[ moleculetype ]
+ BEN  3
+
+[ atoms ]
+  1 nv 1 BEN N1   1 -0.469100 14.01000
+  2 ce 1 BEN C2   2  0.523400 12.01000
+  3 nv 1 BEN N3   3 -0.453200 14.01000
+  4 ca 1 BEN C4   4 -0.261900 12.01000
+  5 ca 1 BEN C5   5 -0.082000 12.01000
+  6 ca 1 BEN C6   6 -0.116000 12.01000
+  7 ca 1 BEN C7   7 -0.058000 12.01000
+  8 ca 1 BEN C8   8 -0.116000 12.01000
+  9 ca 1 BEN C9   9 -0.082000 12.01000
+ 10 hn 1 BEN H10 10  0.326700  1.00800
+ 11 hn 1 BEN H11 11  0.326700  1.00800
+ 12 hn 1 BEN H12 12  0.326700  1.00800
+ 13 hn 1 BEN H13 13  0.326700  1.00800
+ 14 ha 1 BEN H14 14  0.149000  1.00800
+ 15 ha 1 BEN H15 15  0.170000  1.00800
+ 16 ha 1 BEN H16 16  0.170000  1.00800
+ 17 ha 1 BEN H17 17  0.170000  1.00800
+ 18 ha 1 BEN H18 18  0.149000  1.00800
+
+[ bonds ]
+ 1 2 1
+ 1 10 1
+ 1 11 1
+ 2 3 1
+ 2 4 1
+ 3 12 1
+ 3 13 1
+ 4 5 1
+ 4 9 1
+ 5 6 1
+ 5 14 1
+ 6 7 1
+ 6 15 1
+ 7 8 1
+ 7 16 1
+ 8 9 1
+ 8 17 1
+ 9 18 1
+"""
+#: the benzamidine heavy atoms of 3PTB (crystal pose, hydrogen-free), shifted away from the fragment
+BEN_POSE = [("C1", (-1.853, 14.311, 16.658)), ("C2", (-2.107, 15.653, 16.758)), ("C3", (-1.774, 16.341, 17.932)),
+            ("C4", (-1.175, 15.662, 19.005)), ("C5", (-0.914, 14.295, 18.885)), ("C6", (-1.257, 13.634, 17.708)),
+            ("C", (-2.193, 13.627, 15.496)), ("N1", (-2.797, 14.235, 14.491)), ("N2", (-1.762, 12.391, 15.309))]
+
+
+def test_r3_ligand_atomtypes_resolve_with_the_installed_forcefield(tmp_path):
+    root = tmp_path / "r3"
+    root.mkdir()
+    shift = np.array([30.0, 30.0, 30.0])
+    het = [_het(9100 + k, n, "BEN", "B", 1, np.array(x) + shift, n[0]) for k, (n, x) in enumerate(BEN_POSE)]
+    (root / "complex.pdb").write_text("\n".join(with_ter(atoms("single_his.pdb")) + het + ["END"]) + "\n")
+    (root / "BEN_GMX.itp").write_text(BEN_ITP)
+    (root / "em.mdp").write_text(EM_MDP)
+    (root / "ions.mdp").write_text(IONS_MDP)
+    m = reason(root, AssembleOptions(target=target())).manifest
+    f = m.initial_state.facets["atomtype_namespace"]
+    assert f.status.value == "satisfied", f.detail
+    assert "installed GROMACS force field amber99sb-ildn" in f.detail
+    # without a force field named by the target nothing is assumed (unchanged behaviour)
+    m = reason(root, AssembleOptions(target=target(forcefield=None, protein_topology={"forcefield": None}))).manifest
+    assert m.initial_state.facets["atomtype_namespace"].status.value == "unknown"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # R4 — insertion codes in [ atoms ] residue numbers
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -184,3 +264,36 @@ def test_r4_insertion_code_residue_numbers_are_parsed(tmp_path):
     assert not t.warnings and mt.n_atoms == 5
     assert [(a.resnr, a.icode) for a in mt.atoms] == [(184, ""), (184, ""), (184, "A"), (184, "A"), (185, "")]
     assert mt.residue_names() == ["GLY", "GLY", "TRP"]          # 184 and 184A are two residues
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# R5 — a complete master is extended with the target's water / ion includes
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@requires_gmx
+def test_r5_complete_master_is_extended_with_the_target_includes(tmp_path):
+    """A master that reproduces the system but includes no water model / ion definitions is extended
+    with the target's explicit includes (never an unanswerable SOLVATE question)."""
+    import subprocess
+    root = tmp_path / "r5"
+    root.mkdir()
+    (root / "p.pdb").write_text("\n".join(with_ter(atoms("single_his.pdb"))) + "\nEND\n")
+    cmd = ["gmx", "pdb2gmx", "-f", "p.pdb", "-o", "system.gro", "-p", "topol.top", "-i", "posre.itp",
+           "-ff", "amber99sb-ildn", "-water", "none", "-ignh", "-his"]
+    p = subprocess.run(cmd, cwd=root, input="1\n", capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr[-1500:]
+    (root / "p.pdb").unlink()
+    (root / "em.mdp").write_text(EM_MDP)
+    (root / "ions.mdp").write_text(IONS_MDP)
+    t = target(protein_topology=None)
+    r = execute(root, ExecuteOptions(assemble=AssembleOptions(target=t), max_operations=1))
+    it = next(it for it in r.iterations if it.outcome is not None)
+    assert it.operation == "ASSEMBLE_TOPOLOGY", r.message
+    req = it.outcome.result["request"]
+    assert req["mode"] == "extend_existing_master"
+    assert req["solvent_ion_includes"] == ["amber99sb-ildn.ff/tip3p.itp", "amber99sb-ildn.ff/ions.itp"]
+    o = reason(root, AssembleOptions(mode="execute", target=t))
+    assert o.resolution.record(o.state.frontier.topology).path.startswith(ART)    # the verified descendant
+    assert o.state.facets["master_topology"].status.value == "satisfied"
+    r = execute(root, ExecuteOptions(assemble=AssembleOptions(target=t)))
+    assert r.stop_reason == StopReason.CONVERGED, r.message

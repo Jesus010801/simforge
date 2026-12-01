@@ -70,6 +70,9 @@ class ResolverOptions:
     lineage: Optional[object] = None            # core.assembly.lineage.Lineage
     #: ligand identity the target requests explicitly (target.ligand.moleculetype_name)
     requested_ligand: Optional[str] = None
+    #: force field the target names (target.forcefield / protein_topology.forcefield); used only
+    #: as the atomtype reference when neither a master topology nor a project force field exists
+    target_forcefield: Optional[str] = None
 
 
 @dataclass
@@ -109,6 +112,9 @@ class Resolution:
     companions: dict[str, str] = field(default_factory=dict)
     #: superseded component artifact id -> reason (identity-preserving verified lineage)
     superseded_components: dict[str, str] = field(default_factory=dict)
+    #: the installed GROMACS force field the target names (atomtypes only), loaded when the
+    #: project has no force-field directory of its own; see ``system_forcefield``
+    installed_forcefield: Optional[ForceFieldView] = None
 
     def record(self, aid: str):
         return self.discovery.by_id(aid).record
@@ -212,6 +218,39 @@ def _parse_all(res: Resolution) -> None:
             rec.status = ArtifactStatus.UNRESOLVED
             rec.status_reason = f"adapter failed: {exc}"
             rec.warnings.append(str(exc))
+
+
+def _installed_forcefield(res: Resolution) -> None:
+    """No project force-field directory: the installed GROMACS force field the target names (if it
+    exists in the library) is the system's atomtype context — read once, atomtypes only."""
+    name = res.options.target_forcefield
+    data = res.options.data_dir
+    if res.forcefields or not name or data is None:
+        return
+    d = Path(data) / f"{name.removesuffix('.ff')}.ff"
+    if (d / "forcefield.itp").is_file():
+        res.installed_forcefield = read_forcefield(d, data_dir=data, with_molecules=False)
+
+
+def system_forcefield(res: Resolution):
+    """(force-field directory, atomtypes, evidence) of the system, or (None, None, why).
+
+    Precedence: the frontier master's single force field; else the single project force-field
+    directory; else (neither exists) the installed force field the target names."""
+    topo = res.frontier_topology
+    if topo is not None:
+        if len(topo.forcefield_dirs) == 1:
+            return Path(topo.forcefield_dirs[0]), topo.atomtypes, f"the frontier master ({res.record(res.frontier.topology).path})"
+        return None, None, f"the frontier master uses {len(topo.forcefield_dirs)} force-field contexts"
+    if len(res.forcefields) == 1:
+        aid, ff = next(iter(res.forcefields.items()))
+        return Path(ff.path), ff.atomtypes, f"the project force field {res.record(aid).path}"
+    if not res.forcefields and res.installed_forcefield is not None:
+        ff = res.installed_forcefield
+        return Path(ff.path), ff.atomtypes, f"the installed GROMACS force field {ff.name} named by the assembly target"
+    return None, None, (f"{len(res.forcefields)} force-field directories found; cannot tell which one the system "
+                        "uses" if res.forcefields else "no master topology, no project force field and no installed "
+                        "force field named by the assembly target")
 
 
 def _parse_log(path: Path) -> dict:
@@ -483,7 +522,14 @@ def _select_topology(res: Resolution) -> None:
         else:
             members = sorted(next(iter(groups.values())))
             tid = members[0]
-            if len(members) > 1:
+            desc = _verified_descendant(res, members)
+            if desc is not None:
+                # e.g. a master extended with the target's water / ion definitions: it describes the
+                # same molecules and is the verified descendant of the others — it supersedes them
+                tid = desc
+                res.frontier.reasons.append(f"{len(members)} equivalent master topologies; using "
+                                            f"{res.record(tid).path}, the verified lineage descendant of the others")
+            elif len(members) > 1:
                 res.frontier.reasons.append(
                     f"{len(members)} equivalent master topologies; using {res.record(tid).path}")
         res.frontier.topology = tid
@@ -547,6 +593,15 @@ def _select_topology(res: Resolution) -> None:
                                           " via " + " -> ".join(f"{e.operation} [{e.source}: {e.origin}]"
                                                                for e in chain))
             res.frontier.superseded.append({"artifact": tid, "path": rec.path, "reason": rec.status_reason})
+
+
+def _verified_descendant(res: Resolution, tops: list[str]) -> Optional[str]:
+    """The one topology that is a verified lineage descendant of every other candidate (None if absent)."""
+    lin = res.options.lineage
+    if lin is None or len(tops) < 2:
+        return None
+    hits = [t for t in tops if all(o == t or lin.path_between(_sha(res, o), _sha(res, t)) for o in tops)]
+    return hits[0] if len(hits) == 1 else None
 
 
 def _lineage_topology(res: Resolution, cid: str, tops: list[str]) -> Optional[str]:
@@ -652,6 +707,8 @@ def ligand_atomtypes(res: Resolution, aid: str) -> dict:
         out.update(res.frontier_topology.atomtypes)
     elif res.options.requested_ligand and len(res.forcefields) == 1:
         out.update(next(iter(res.forcefields.values())).atomtypes)
+    elif not res.forcefields and res.installed_forcefield is not None:
+        out.update(res.installed_forcefield.atomtypes)
     for a in (res.companions.get(aid), aid):
         if a in res.topologies:
             out.update(res.topologies[a].atomtypes)
@@ -1192,6 +1249,7 @@ def resolve(discovery: Discovery, options: Optional[ResolverOptions] = None) -> 
         options.data_dir = gromacs_data_prefix()
     res = Resolution(discovery=discovery, options=options)
     _parse_all(res)
+    _installed_forcefield(res)
     _build_library(res)
     _mark_simulation_products(res)
     _select_frontier(res)

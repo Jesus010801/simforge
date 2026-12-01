@@ -5,7 +5,8 @@ Two modes, one validation:
 * ``extend_existing_master`` — the active master is an immutable input (already relocated
   next to the output by the caller).  Its text is kept: new atomtype companions are inserted
   right after the force-field include (atomtypes must precede every moleculetype), new
-  component ITPs right before ``[ system ]`` (top level), and only ``[ molecules ]`` is
+  component ITPs and then the solvent / ion definitions the master lacks for the target
+  right before ``[ system ]`` (top level), and only ``[ molecules ]`` is
   reconstructed — from the caller's complete frontier alignment, never by appending.
 * ``compose_from_components`` — no master exists: force field, companions, component ITPs
   (frontier order), solvent/ion definitions, ``[ system ]``, ``[ molecules ]``.
@@ -50,7 +51,9 @@ class AssembleMasterRequest(BaseModel):
     * ``atomtype_includes``     companions to add (provenance-proven), dependency order
     * ``moleculetype_includes`` component ITPs to add, in order of first frontier appearance
     * ``molecules``             the COMPLETE ordered [ molecules ] derived from the frontier alignment
-    * ``forcefield_include`` / ``solvent_ion_includes`` / ``system_name``  compose mode only
+    * ``forcefield_include`` / ``system_name``  compose mode only
+    * ``solvent_ion_includes``  explicit target water / ion definitions (compose: always; extend: only
+                                those the master lacks — the caller never repeats one it includes)
     * ``component_assignments`` evidence for non-unique block assignments (recorded, not rendered)
     """
     mode: Literal["extend_existing_master", "compose_from_components"]
@@ -141,6 +144,14 @@ def _render_extend(text: str, req: AssembleMasterRequest) -> tuple[Optional[str]
             out.append("; component topologies integrated by simforge assemble")
             inserted.append(len(out) - 1)
             for spec in req.moleculetype_includes:
+                out.append(f'#include "{spec}"')
+                inserted.append(len(out) - 1)
+            out.append("")
+            inserted.append(len(out) - 1)
+        if i == sys_i and req.solvent_ion_includes:
+            out.append("; solvent / ion definitions required by the assembly target")
+            inserted.append(len(out) - 1)
+            for spec in req.solvent_ion_includes:
                 out.append(f'#include "{spec}"')
                 inserted.append(len(out) - 1)
             out.append("")
@@ -241,7 +252,7 @@ def assemble_master_topology(system_gro: Path, request: AssembleMasterRequest, m
     res.molecules_after = [list(e) for e in request.molecules]
     res.molecules_reconstructed = True
     res.includes_added = request.atomtype_includes + request.moleculetype_includes + (
-        [request.forcefield_include] + request.solvent_ion_includes if base_text is None else [])
+        [request.forcefield_include] if base_text is None else []) + request.solvent_ion_includes
     return commit(res, st, {STAGED_TOP: ("output_topology", master_out)}, prov)
 
 
