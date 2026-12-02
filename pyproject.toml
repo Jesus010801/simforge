@@ -45,8 +45,10 @@ dependencies = [
 chem = ["rdkit>=2022.09"]
 # Free-energy-landscape and MD-study plotting.
 analysis = ["matplotlib>=3.6"]
-# Optional acceleration for validators/membrane_water (cKDTree/ndimage);
-# the engine is fully functional and tested on pure numpy without this.
+# Spatial geometry capability: optional acceleration for validators/membrane_water
+# (v1 is fully functional on pure numpy), and REQUIRED by membrane_water_v2 and
+# core.membrane_ops (periodic KD-trees, connected components, distance
+# transforms); without it those report an explicit capability failure.
 spatial = ["scipy>=1.10"]
 # Everything needed to run the test suite and contribute.
 dev = [

@@ -17,6 +17,8 @@ AMINO_ACIDS: frozenset[str] = frozenset({
     # protonation / tautomer / disulfide variants
     "HID", "HIE", "HIP", "HSD", "HSE", "HSP", "CYX", "CYM", "ASH", "GLH",
     "LYN", "ARN", "TYM", "MSE", "SEC", "PYL",
+    # GROMACS building-block names pdb2gmx writes for explicit states (OPLS-AA / GROMOS)
+    "HISD", "HISE", "HISH", "HISA", "HISB", "ASPH", "GLUH", "LYSH", "LYSN", "ARGN", "CYS2", "CYSH",
     # terminal caps
     "ACE", "NME", "NMA", "NH2", "FOR",
 })

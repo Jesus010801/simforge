@@ -20,6 +20,7 @@ from typing import Optional
 
 from analysis.campaign.structure.residue_classes import classify_resname
 from analysis.campaign.structure.spatial import _iter_atoms
+from utils.atom_names import is_heavy_atom_name
 
 #: A candidate needs at least this many heavy atoms to be a *plausible* ligand.
 #: Smaller unknown molecules (glycerol 6, sulfate/phosphate 5, acetate or
@@ -51,9 +52,8 @@ class CandidateScan:
     embedded_nonstandard: list[dict] = field(default_factory=list)    # modified polymer residues
 
 
-def _is_heavy(atom_name: str) -> bool:
-    name = atom_name.lstrip("0123456789")
-    return bool(name) and name[0].upper() != "H"
+#: shared rule (utils.atom_names); the private alias keeps existing callers unchanged
+_is_heavy = is_heavy_atom_name
 
 
 def _residues(structure_path: Path):
@@ -72,7 +72,17 @@ def _residues(structure_path: Path):
 
 
 def scan_ligand_candidates(structure_path: str | Path) -> CandidateScan:
-    res = _residues(Path(structure_path))
+    return scan_residue_records(_residues(Path(structure_path)))
+
+
+def scan_residue_records(res: list[tuple]) -> CandidateScan:
+    """Ligand-candidate scan over already-read residues.
+
+    ``res`` items are ``((chain, resseq, resname), residue_class, [atom ids], heavy_count)``
+    in file order — the shape produced by ``_residues``.  Lets callers that
+    already hold a parsed structure (e.g. ``core.assembly``) reuse the exact
+    candidate rules without re-reading the file.
+    """
     scan = CandidateScan()
     excluded: Counter = Counter()
     for i, (key, cls, atoms, heavy) in enumerate(res):

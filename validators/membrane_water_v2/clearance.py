@@ -1,11 +1,17 @@
 """Exact periodic distance to unions of unequal atomic spheres."""
 import numpy as np
-from scipy.spatial import cKDTree
+try:  # guarded: SciPy is the declared 'spatial' capability
+    from scipy.spatial import cKDTree
+except ImportError:  # pragma: no cover
+    cKDTree = None
 from .models import FreeSpaceField
 from .cell import Lattice
 
 class ClearanceIndex:
     def __init__(self,geometry):
+        if cKDTree is None:
+            from .periodic import SpatialCapabilityError
+            raise SpatialCapabilityError("clearance queries require SciPy (install the 'spatial' extra)")
         self.geometry=geometry;self.groups=[];geometry.cell.require_orthogonal()
         coords=geometry.cell.local(geometry.coordinates)
         for radius in np.unique(geometry.radii):
