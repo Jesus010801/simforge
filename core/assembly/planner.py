@@ -23,7 +23,9 @@ from core.assembly.models import (
     AssemblyPlan, FacetStatus, MolecularState, OperationKind, PlannedOperation, Progress,
     SkippedOperation,
 )
-from core.assembly.operations import CATALOG, OperationSpec
+from core.assembly.operations import (
+    CATALOG, MASTER_FROM_COMPONENT, RELATIONSHIP_SCOPED, OperationSpec, multi_ligand_message,
+)
 from core.assembly.state import FACET_ORDER
 from core.execution_models import PlanStatus, SimulationPlan, SimulationStep, StepStage, StepType
 from workflows.workflow_graph import WorkflowGraph
@@ -148,6 +150,9 @@ def plan_assembly(state: MolecularState, *, pending_decisions: Optional[list[str
     if any(not o.automatable for o in ops):
         plan.blocking_reasons.append("plan contains external operations that SimForge cannot perform: "
                                      + ", ".join(o.operation for o in ops if not o.automatable))
+    boundary = relationship_boundary(state, [o.operation for o in ops])
+    if boundary:
+        plan.unsupported.append(boundary)
     if pending_decisions:
         plan.status = "decision_required"
         plan.blocking_reasons.append(f"pending decisions: {pending_decisions}")
@@ -155,9 +160,33 @@ def plan_assembly(state: MolecularState, *, pending_decisions: Optional[list[str
         plan.status = "blocked"
     elif not ops:
         plan.status = "nothing_to_do"
+    elif plan.unsupported:
+        plan.status = "unsupported"
     if ops:
         _order_with_workflow_graph(plan)
     return plan
+
+
+def relationship_boundary(state: MolecularState, planned: list[str]) -> Optional[str]:
+    """The unsupported-operation stop the ligand bindings will raise on this plan, if any.
+
+    The bindings act on one pending relationship (a ligand no master topology covers).  Pending
+    are the ligands no topology covers now, plus — when the plan first makes a generated
+    component topology the system master — those whose coverage is only inferred from their
+    own definition.  The boundary is reached when a relationship-scoped operation is needed
+    (planned now, or needed after that master exists) while more than one is pending."""
+    creates_master = any(op in MASTER_FROM_COMPONENT for op in planned)
+    displaced = [lg for lg in state.ligands if creates_master and lg.topology_coverage == "inferred"]
+    pending = [lg for lg in state.ligands if not lg.topology_covered] + displaced
+    scoped = [RELATIONSHIP_SCOPED[op] for op in planned if op in RELATIONSHIP_SCOPED]
+    if any(lg.preparation_required for lg in displaced):
+        scoped.append("NORMALIZE_LIGAND_PARAMETERIZATION")
+    if not scoped or len(pending) < 2:
+        return None
+    # the binding the executor reaches first: normalization precedes pose placement
+    op = "NORMALIZE_LIGAND_PARAMETERIZATION" if "NORMALIZE_LIGAND_PARAMETERIZATION" in scoped else scoped[0]
+    names = [f"{lg.residue_name} {lg.residue_number}" for lg in state.ligands if lg in pending]
+    return multi_ligand_message(op, names)
 
 
 def _add_ordering_edges(ops: list[PlannedOperation]) -> None:

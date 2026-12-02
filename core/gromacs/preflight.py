@@ -162,6 +162,9 @@ def grompp_preflight(coordinates: Path, topology: Path, request: PreflightReques
     after = {role: sha256_file(p) for role, p in inputs.items()}
     res.checks.append(Check(name="inputs_unchanged", passed=after == before,
                             detail="coordinates, topology and MDP are byte-identical after preprocessing"))
+    fatal_first = not r.ok and not policy.unexpected       # a fatal error, not a warning, stopped grompp
+    if fatal_first:
+        res.diagnostics.append(f"gmx grompp failed: {inv.error_summary}")
     if not policy.passed:
         res.diagnostics += [f"unexpected warning [{w.location}]: {w.text}" for w in policy.unexpected]
         missing = list(policy.expected)
@@ -169,7 +172,7 @@ def grompp_preflight(coordinates: Path, topology: Path, request: PreflightReques
             if w.accepted and w.category in missing:
                 missing.remove(w.category)
         res.diagnostics += [f"expected warning not emitted: {m}" for m in missing]
-    if not r.ok:
+    if not r.ok and not fatal_first:
         res.diagnostics.append(f"gmx grompp failed: {inv.error_summary}")
     if not all(c.passed for c in res.checks if c.severity == "blocking"):
         res.status = OpStatus.FAILED                        # staging kept for diagnosis

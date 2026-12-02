@@ -259,3 +259,89 @@ def test_active_missing_include_blocks_but_inactive_conditional_one_is_diagnosti
     bad = extend(toy, part, mols, ["active.itp"])
     assert bad.status == OpStatus.FAILED and not (toy / "assembled.top").exists()
     assert not next(c for c in bad.checks if c.name == "includes_resolve").passed
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# inline [ atomtypes ] in several components (1U72 R2)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _two_ligands(root: Path, second_prefix: str = "L_", edit=lambda t: t) -> AssembleMasterRequest:
+    """TOL + TOM, each ITP with inline [ atomtypes ] (shared, identical types unless prefixed/edited;
+    the ``L_`` prefix keeps them apart from the toy force field's own opls_800/801)."""
+    _toy.ligand_itp(root / "TOL_GMX.itp", name="TOL", prefix="L_")
+    _toy.ligand_itp(root / "TOM_GMX.itp", name="TOM", prefix=second_prefix)
+    (root / "TOM_GMX.itp").write_text(edit((root / "TOM_GMX.itp").read_text()))
+    _toy.write_gro(root / "ligands.gro", [_toy.ligand_full_seg("TOL"), _toy.ligand_full_seg("TOM", center=(3.5, 4, 4))],
+                   box=(6.0, 6.0, 6.0))
+    return AssembleMasterRequest(mode="compose_from_components", forcefield_include="toyff.ff/forcefield.itp",
+                                 moleculetype_includes=["TOL_GMX.itp", "TOM_GMX.itp"],
+                                 molecules=[("TOL", 1), ("TOM", 1)])
+
+
+def _sections(text: str) -> list[str]:
+    return [l.split(";")[0].strip().strip("[] ").strip() for l in text.splitlines()
+            if l.split(";")[0].strip().startswith("[")]
+
+
+def test_inline_atomtypes_of_several_components_are_merged_before_every_moleculetype(toy):
+    req = _two_ligands(toy)
+    before = {f: (toy / f).read_bytes() for f in ("TOL_GMX.itp", "TOM_GMX.itp")}
+    res = assemble_master_topology(toy / "ligands.gro", req, toy / "two.top")
+    assert res.status == OpStatus.SUCCEEDED, [(c.name, c.values) for c in res.checks if not c.passed]
+    assert {c.name: c.passed for c in res.checks}["atomtypes_precede_moleculetypes"]
+    assert {f: (toy / f).read_bytes() for f in before} == before                     # components untouched
+    text = (toy / "two.top").read_text()
+    assert _sections(text) == ["atomtypes", "system", "molecules"]                    # one merged section
+    assert text.count(" L_opls_800 ") == 1                                              # identical rows once
+    derived = res.atomtypes_hoisted_from
+    assert derived == {"TOL_GMX.itp": "two_TOL_GMX.itp", "TOM_GMX.itp": "two_TOM_GMX.itp"}
+    for spec, name in derived.items():
+        assert f'#include "{name}"' in text and f'#include "{spec}"' not in text
+        copy = (toy / name).read_text()
+        assert "atomtypes" not in _sections(copy) and "moleculetype" in _sections(copy)
+    assert {o.role for o in res.outputs} == {"output_topology", "component_topology:TOL_GMX.itp",
+                                             "component_topology:TOM_GMX.itp"}
+    top = parse(toy / "two.top")
+    assert top.molecules == [("TOL", 1), ("TOM", 1)] and not top.atomtype_redefinitions
+
+
+def test_conflicting_inline_atomtypes_are_refused_not_merged(toy):
+    req = _two_ligands(toy, edit=lambda t: t.replace("3.55000E-01", "3.60000E-01", 1))
+    res = assemble_master_topology(toy / "ligands.gro", req, toy / "two.top")
+    assert res.status == OpStatus.PRECONDITION_FAILED and not (toy / "two.top").exists()
+    assert any("L_opls_800 is defined differently" in v.message for v in res.preconditions)
+
+
+def test_one_component_with_inline_atomtypes_is_included_in_place(toy):
+    """Valid as is (no moleculetype precedes it): rendered exactly as before, no derived copy."""
+    _toy.ligand_itp(toy / "TOL_GMX.itp", name="TOL", prefix="L_")
+    _toy.write_gro(toy / "one.gro", [_toy.ligand_full_seg("TOL")], box=(6.0, 6.0, 6.0))
+    req = AssembleMasterRequest(mode="compose_from_components", forcefield_include="toyff.ff/forcefield.itp",
+                                moleculetype_includes=["TOL_GMX.itp"], molecules=[("TOL", 1)])
+    res = assemble_master_topology(toy / "one.gro", req, toy / "one.top")
+    assert res.status == OpStatus.SUCCEEDED and res.atomtypes_hoisted_from == {}
+    assert (toy / "one.top").read_text() == (
+        "; composed by simforge assemble from resolved component topologies\n\n"
+        '#include "toyff.ff/forcefield.itp"\n\n#include "TOL_GMX.itp"\n\n[ system ]\nSimForge system\n\n'
+        "[ molecules ]\n; Compound      #mols\nTOL             1\n")
+
+
+def test_extend_moves_a_new_components_inline_atomtypes_before_the_masters_moleculetypes(toy):
+    part = master(toy, "part.top", [("Protein_chain_A", 1), ("DPP", 1)], ["topol_Protein_chain_A.itp", "topol_DPP.itp"])
+    _toy.ligand_itp(toy / "TOL_GMX.itp", name="TOL", prefix="TOL_")
+    res = extend(toy, part, [("Protein_chain_A", 1), ("DPP", 1), ("TOL", 1)], ["TOL_GMX.itp"])
+    assert res.status == OpStatus.SUCCEEDED, [(c.name, c.values) for c in res.checks if not c.passed]
+    checks = {c.name: c.passed for c in res.checks}
+    assert checks["existing_master_preserved"] and checks["atomtypes_precede_moleculetypes"]
+    assert res.atomtypes_hoisted_from == {"TOL_GMX.itp": "assembled_TOL_GMX.itp"}
+
+
+def test_an_atomtypes_directive_after_a_moleculetype_never_promotes(toy):
+    """The order check itself: a master that already breaks it is not repaired, and not promoted."""
+    _toy.ligand_itp(toy / "TOL_GMX.itp", name="TOL", prefix="TOL_")
+    part = master(toy, "part.top", [("Protein_chain_A", 1), ("DPP", 1), ("TOL", 1)],
+                  ["topol_Protein_chain_A.itp", "topol_DPP.itp", "TOL_GMX.itp"])
+    res = extend(toy, part, [("Protein_chain_A", 1), ("DPP", 1), ("TOL", 1)], [])
+    assert res.status == OpStatus.FAILED and not (toy / "assembled.top").exists()
+    bad = next(c for c in res.checks if c.name == "atomtypes_precede_moleculetypes")
+    assert not bad.passed and "TOL_GMX.itp" in bad.values["atomtypes_after_moleculetype"][0]

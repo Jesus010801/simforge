@@ -141,6 +141,8 @@ def render(manifest: AssemblyManifest, console: Console, *, show_artifacts: bool
             c.print(f"      [dim]{_x(o.reason[:150])}[/]")
         for r in plan.blocking_reasons:
             c.print(f"  [red]blocked:[/] {_x(r)}")
+        for r in plan.unsupported:
+            c.print(f"  [red]execution boundary (unsupported_operation):[/] {_x(r)}")
         skipped = [s for s in plan.skipped if not s.reason.startswith("not required")]
         if skipped and st.progress.value != "simulation_started":
             c.print("\n  [bold]Skipped[/]")

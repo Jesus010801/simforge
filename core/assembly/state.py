@@ -256,13 +256,17 @@ def build_state(res: Resolution, target: Optional[TargetOptions] = None) -> Mole
         sm = lr.molecule
         lid = f"ligand:{sm.resname}{sm.resnum}"
         rep = lr.reports.get(lr.accepted) if lr.accepted else None
+        coverage = "none" if not lr.covered else "master" if res.frontier.topology is not None else "inferred"
         st.ligands.append(LigandState(
             component_id=lid, residue_name=sm.resname, residue_number=sm.resnum, atom_count=sm.n_atoms,
             heavy_atoms=sm.heavy_atoms, hydrogens=sm.hydrogens,
             pose_kind="parameterized_geometry" if lr.covered or _complete_geometry(lr, view) else "coordinates_only",
             topology_covered=lr.covered, parameterization=lr.accepted,
             parameterization_molecule=lr.covering_moleculetype or (lr.accepted_moleculetype.name
-                                                                   if lr.accepted_moleculetype else None)))
+                                                                   if lr.accepted_moleculetype else None),
+            topology_coverage=coverage,
+            preparation_required=coverage == "inferred" and _definition_needs_preparation(
+                res, lr.covering_moleculetype)))
         st.components.append(StateComponent(
             id=lid, kind=sm.kind, label=f"{sm.kind} {sm.resname} {sm.resnum}", resnames=[sm.resname],
             residue_count=1, atom_count=sm.n_atoms, heavy_atom_count=sm.heavy_atoms,
@@ -625,6 +629,17 @@ def _missing_definitions(res: Resolution, topo, comp, target: TargetOptions) -> 
     if target.solvent_required and target.ions_include and not comp.ions and undefined:
         out.append(("ions.include", f"ion definitions (ions.include {target.ions_include!r}: {undefined} undefined)"))
     return out
+
+
+def _definition_needs_preparation(res: Resolution, name: Optional[str]) -> bool:
+    """Whether a ligand definition named ``name`` must be normalized before a master may include
+    it: a defining file with inline [ atomtypes ], or a generic moleculetype name."""
+    if not name:
+        return False
+    if generic_name(name):
+        return True
+    return any(name == mt.name and aid in res.topologies and res.topologies[aid].inline_atomtypes
+               for aid, mt in res.library)
 
 
 def _complete_geometry(lr, view) -> bool:

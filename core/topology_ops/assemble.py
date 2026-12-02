@@ -11,12 +11,20 @@ Two modes, one validation:
 * ``compose_from_components`` — no master exists: force field, companions, component ITPs
   (frontier order), solvent/ion definitions, ``[ system ]``, ``[ molecules ]``.
 
+Inline ``[ atomtypes ]``: a component ITP may define its atomtypes inline only while no
+moleculetype precedes it.  When one would follow a moleculetype (a second such component, or
+any in extend mode), the inline sections of all such components are merged into one
+``[ atomtypes ]`` section right after the force-field include (identical definitions once;
+conflicting ones refused) and the master includes a derived copy of each of those components
+without its ``[ atomtypes ]`` section (``<master stem>_<file name>``, written beside the master
+and recorded as an output).  The component files themselves are never modified.
+
 Postconditions (blocking): the active include closure resolves (everything the preprocessor
 reads with the current defines, including the components' own active includes), every moleculetype is defined
 exactly once, every atomtype resolves, no conflicting atomtype redefinition, no include
 twice, one force-field context, ``[ molecules ]`` reproduces every coordinate atom exactly
-once, and (extend) everything of the old master outside ``[ molecules ]`` is preserved
-line for line.  Includes inside inactive conditional blocks of the integrated components
+once, ``[ atomtypes ]`` never follows a ``[ moleculetype ]`` in the active include closure, and
+(extend) everything of the old master outside ``[ molecules ]`` is preserved line for line.  Includes inside inactive conditional blocks of the integrated components
 (e.g. ``#ifdef POSRES``) are reported, not blocking.  Component files and the old master are
 never modified.
 """
@@ -74,6 +82,8 @@ class AssembleMasterResult(OperationResult):
     molecules_after: list[list] = Field(default_factory=list)
     molecules_reconstructed: bool = False
     includes_added: list[str] = Field(default_factory=list)
+    #: component include -> derived include (inline [ atomtypes ] moved into the master)
+    atomtypes_hoisted_from: dict[str, str] = Field(default_factory=dict)
     n_atoms: Optional[int] = None
     covered_atoms: Optional[int] = None
     component_charges_e: dict[str, float] = Field(default_factory=dict)
@@ -120,7 +130,67 @@ def _resolve(spec: str, here: Path) -> Optional[Path]:
     return None
 
 
-def _render_extend(text: str, req: AssembleMasterRequest) -> tuple[Optional[str], list[int], list[str]]:
+def _split_atomtypes(path: Path) -> tuple[list[str], str, list[str]]:
+    """(inline ``[ atomtypes ]`` rows, the file text without those sections, problems)."""
+    rows, keep, problems, depth, inside = [], [], [], 0, False
+    for line in path.read_text(errors="replace").splitlines():
+        if _COND_OPEN.match(line):
+            depth += 1
+        elif _COND_CLOSE.match(line):
+            depth = max(0, depth - 1)
+        m = _SECTION.match(line.split(";", 1)[0])
+        if m:
+            inside = m.group(1).strip().lower() == "atomtypes"
+            if inside and depth:
+                problems.append(f"{path.name}: [ atomtypes ] inside a conditional block")
+            if inside:
+                continue
+        if inside:
+            if line.split(";", 1)[0].strip():
+                rows.append(line)
+            continue
+        if _INCLUDE.match(line):
+            problems.append(f"{path.name}: includes {_INCLUDE.match(line).group(2)!r}; a copy beside the master "
+                            "would resolve it from another directory")
+        keep.append(line)
+    return rows, "\n".join(keep) + "\n", problems
+
+
+def _hoist_atomtypes(req: AssembleMasterRequest, root: Path, stem: str, extend: bool
+                     ) -> tuple[dict[str, tuple[str, str]], list[str], list[str]]:
+    """({component spec: (derived name, derived text)}, merged [ atomtypes ] lines, problems).
+
+    Empty unless a component with inline [ atomtypes ] would follow a moleculetype."""
+    split = {spec: _split_atomtypes(_resolve(spec, root)) for spec in req.moleculetype_includes}
+    defining = [spec for spec in req.moleculetype_includes if split[spec][0]]
+    if not defining or (not extend and defining == req.moleculetype_includes[:1]):
+        return {}, [], []                      # in place they precede every moleculetype: valid as is
+    problems, seen, merged, derived, used = [], {}, [], {}, set()
+    for spec in defining:
+        rows, text, probs = split[spec]
+        problems += probs
+        for row in rows:
+            tok = row.split(";", 1)[0].split()
+            if tok[0] in seen:
+                if seen[tok[0]][1] != tok:
+                    problems.append(f"atomtype {tok[0]} is defined differently in {seen[tok[0]][0]} and {spec}")
+                continue
+            seen[tok[0]] = (spec, tok)
+            merged.append(row)
+        name = f"{stem}_{Path(spec).name}"
+        k = 1
+        while name in used:
+            k += 1
+            name = f"{stem}_{k}_{Path(spec).name}"
+        used.add(name)
+        derived[spec] = (name, text)
+    block = ["; [ atomtypes ] of the integrated components (moved here: atomtypes precede every moleculetype)",
+             "[ atomtypes ]"] + merged + [""]
+    return derived, block, problems
+
+
+def _render_extend(text: str, req: AssembleMasterRequest, hoisted: Optional[list[str]] = None
+                   ) -> tuple[Optional[str], list[int], list[str]]:
     """(rendered text, indices of inserted lines in the part before [ molecules ], problems)."""
     lines = text.splitlines()
     problems: list[str] = []
@@ -161,14 +231,19 @@ def _render_extend(text: str, req: AssembleMasterRequest) -> tuple[Optional[str]
             for spec in req.atomtype_includes:
                 out.append(f'#include "{spec}"')
                 inserted.append(len(out) - 1)
+            for hl in hoisted or []:
+                out.append(hl)
+                inserted.append(len(out) - 1)
     out += _molecules_block(req.molecules) + lines[after_mol:]
     return "\n".join(out) + "\n", inserted, []
 
 
-def _render_compose(req: AssembleMasterRequest) -> str:
+def _render_compose(req: AssembleMasterRequest, hoisted: Optional[list[str]] = None) -> str:
     out = ["; composed by simforge assemble from resolved component topologies", "",
            f'#include "{req.forcefield_include}"']
     out += [f'#include "{s}"' for s in req.atomtype_includes]
+    if hoisted:
+        out += [""] + hoisted[:-1]
     out += [""] + [f'#include "{s}"' for s in req.moleculetype_includes]
     if req.solvent_ion_includes:
         out += [""] + [f'#include "{s}"' for s in req.solvent_ion_includes]
@@ -216,20 +291,31 @@ def assemble_master_topology(system_gro: Path, request: AssembleMasterRequest, m
     if V:
         return res
     base_text = base_master.read_text() if base_master is not None else None
+    derived, hoisted, problems = _hoist_atomtypes(request, root, master_out.stem, base_text is not None)
+    for p in problems:
+        V.append(Violation(field="component_atomtypes", message=p))
+    if V:
+        return res
+    rendered = request
+    if derived:
+        res.atomtypes_hoisted_from = {spec: name for spec, (name, _) in derived.items()}
+        rendered = request.model_copy(update={"moleculetype_includes": [
+            derived[s][0] if s in derived else s for s in request.moleculetype_includes]})
     if base_text is not None:
         res.molecules_before = [list(e) for e in _parse(base_master, root).molecules]
     if base_text is not None:
-        text, inserted, problems = _render_extend(base_text, request)
+        text, inserted, problems = _render_extend(base_text, rendered, hoisted)
         for p in problems:
             V.append(Violation(field="base_master", message=p))
         if V:
             return res
     else:
-        text, inserted = _render_compose(request), []
+        text, inserted = _render_compose(rendered, hoisted), []
     if not execute:
         res.status = OpStatus.RENDERED
         return res
-    outputs = {"output_topology": master_out}
+    outputs = {"output_topology": master_out,
+               **{f"component_topology:{spec}": root / name for spec, (name, _) in derived.items()}}
     if reuse:
         doc, why = try_reuse(OPERATION, res.request, inputs, outputs, prov, None)
         if doc is not None:
@@ -242,7 +328,10 @@ def assemble_master_topology(system_gro: Path, request: AssembleMasterRequest, m
     st = Staging(root, "assemble_master")
     res.staging_dir = str(st.path)
     staged = st.write(STAGED_TOP, text)
-    _postconditions(res, staged, root, read_gro(system_gro), request, base_text, inserted)
+    for name, dtext in derived.values():
+        st.write(name, dtext)
+    components = [st.path / derived[s][0] if s in derived else _resolve(s, root) for s in request.moleculetype_includes]
+    _postconditions(res, staged, root, read_gro(system_gro), request, base_text, inserted, components)
     for f in res.inputs:                                         # inputs are immutable
         if fingerprint(f.role, Path(f.path)).sha256 != f.sha256:
             res.checks.append(Check(name=f"input_unchanged:{f.role}", passed=False))
@@ -251,19 +340,64 @@ def assemble_master_topology(system_gro: Path, request: AssembleMasterRequest, m
         return res
     res.molecules_after = [list(e) for e in request.molecules]
     res.molecules_reconstructed = True
-    res.includes_added = request.atomtype_includes + request.moleculetype_includes + (
+    res.includes_added = rendered.atomtype_includes + rendered.moleculetype_includes + (
         [request.forcefield_include] if base_text is None else []) + request.solvent_ion_includes
-    return commit(res, st, {STAGED_TOP: ("output_topology", master_out)}, prov)
+    return commit(res, st, {STAGED_TOP: ("output_topology", master_out),
+                            **{name: (f"component_topology:{spec}", root / name)
+                               for spec, (name, _) in derived.items()}}, prov)
+
+
+def _directive_order(top: Path, root: Path) -> list[str]:
+    """Places where [ atomtypes ] follows a [ moleculetype ] in the active include closure
+    (conditional blocks are skipped: inactive by default, and never used for these here)."""
+    bad: list[str] = []
+    state = {"moleculetype": None}
+    data = gromacs_data_prefix()
+
+    def walk(path: Path, depth: int) -> None:
+        if depth > 30:
+            return
+        cond = 0
+        for k, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if _COND_OPEN.match(line):
+                cond += 1
+                continue
+            if _COND_CLOSE.match(line):
+                cond = max(0, cond - 1)
+                continue
+            if cond:
+                continue
+            if (m := _INCLUDE.match(line)):
+                spec = m.group(2)
+                local = [root / spec, path.parent / spec] if depth == 0 else [path.parent / spec, root / spec]
+                cands = (local if m.group(1) == '"' else []) + ([Path(data) / spec] if data is not None else [])
+                hit = next((c for c in cands if c.is_file()), None)
+                if hit is not None:
+                    walk(hit, depth + 1)
+                continue
+            sec = _SECTION.match(line.split(";", 1)[0])
+            if not sec:
+                continue
+            name = sec.group(1).strip().lower()
+            if name == "moleculetype" and state["moleculetype"] is None:
+                state["moleculetype"] = f"{path.name}:{k}"
+            elif name == "atomtypes" and state["moleculetype"] is not None:
+                bad.append(f"{path.name}:{k} (after the [ moleculetype ] at {state['moleculetype']})")
+
+    walk(top, 0)
+    return bad
 
 
 def _postconditions(res: AssembleMasterResult, staged: Path, root: Path, view, req: AssembleMasterRequest,
-                    base_text: Optional[str], inserted: list[int]) -> None:
+                    base_text: Optional[str], inserted: list[int], components: list[Path]) -> None:
     C = res.checks.append
     top = _parse(staged, root)
     C(Check(name="includes_resolve", passed=not top.missing_includes, values={"missing": top.missing_includes}))
     lines = staged.read_text().splitlines()
     incs = _top_level_includes(lines)
-    resolved = [_resolve(s, root) if q == '"' else s for _, q, s in incs]
+    # specs are written as seen from the output directory; derived component copies are staged
+    # beside the staged master until commit
+    resolved = [(_resolve(s, root) or _resolve(s, staged.parent)) if q == '"' else s for _, q, s in incs]
     dup = sorted({str(p) for p in resolved if resolved.count(p) > 1})
     C(Check(name="no_duplicate_includes", passed=not dup, values={"duplicates": dup}))
     # Include semantics, explicit:
@@ -272,9 +406,12 @@ def _postconditions(res: AssembleMasterResult, staged: Path, root: Path, view, r
     #  * includes inside conditional blocks of the integrated components (e.g. #ifdef POSRES)
     #    -> diagnostic only: inactive by default, and components are included in place, so
     #    integration cannot change whether they resolve.
+    order = _directive_order(staged, root)
+    C(Check(name="atomtypes_precede_moleculetypes", passed=not order,
+            detail="grompp refuses an [ atomtypes ] directive after a [ moleculetype ] (invalid directive order)",
+            values={"atomtypes_after_moleculetype": order[:5]}))
     conditional: list[str] = []
-    for spec in req.moleculetype_includes:
-        itp = _resolve(spec, root)
+    for spec, itp in zip(req.moleculetype_includes, components):
         depth = 0
         for line in itp.read_text(errors="replace").splitlines():
             if _COND_OPEN.match(line):
