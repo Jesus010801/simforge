@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,spatial]"
       - name: Run test suite (no gmx, no rdkit)
         run: pytest -m "not gmx and not rdkit" -q -p no:cacheprovider
 
@@ -47,7 +47,7 @@ jobs:
           # Pin to the version SimForge is validated against (see README /
           # THIRD_PARTY_NOTICES). Do not claim support for versions not tested.
           conda install -y "gromacs=2025.2"
-          pip install -e ".[dev]"
+          pip install -e ".[dev,spatial]"
       - name: GROMACS version
         run: gmx --version | head -n 20
       - name: Real-gmx multi-component regression
